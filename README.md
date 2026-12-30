@@ -1,0 +1,133 @@
+# DeixaJogar
+
+> **Status: Em desenvolvimento (MVP)**  
+> Este projeto foi criado principalmente para **jogar com amigos** — funcionando como um "Controle 2" remoto (estilo *Steam Remote Play Together*), mas com um **lobby social** onde seu amigo pede permissão antes de entrar, direto pelo navegador e sem instalar clientes no PC ou celular dele.
+
+---
+
+## Como funciona
+
+1. Seu amigo acessa o endereço HTTPS do seu PC pelo **Tailscale** direto no navegador (PC ou celular).
+2. O lobby identifica automaticamente quem está entrando (via cabeçalhos do `tailscale serve`, ou pede um apelido) e exibe a opção **Tela Atual (Co-op / Controle 2)** além dos jogos detectados na sua **Steam** (e jogos extras via `games.json`).
+3. Ele clica em **Quero Jogar** e aguarda.
+4. No seu PC, o **Painel do Anfitrião** (`http://127.0.0.1:7878/host.html`, acessível **apenas localmente**) toca um alerta para você **Aceitar** ou **Recusar**.
+5. Ao aceitar, abre uma tela de vídeo estilo YouTube (`/play.html`) no navegador do amigo via **WebRTC** (captura FFmpeg `ddagrab` + `h264_nvenc` com fallback automático para `libx264`).
+6. Os comandos do controle (via **Gamepad API** do navegador ou controle virtual na tela) voltam por um **WebRTC DataChannel (UDP)** direto para um **Controle 2 Xbox 360 virtual** (`ViGEmBus`) no Windows — sem expor mouse ou teclado para o convidado.
+
+---
+
+## Arquitetura
+
+- **Backend (Rust):** `axum` (HTTP + WebSockets), `webrtc` (vídeo RTP + DataChannel), `tokio`, `vigem-client` (Xbox 360 virtual no Windows).
+- **Captura de vídeo:** `ffmpeg` (`ddagrab` + `h264_nvenc` para placas NVIDIA, ou `libx264` em fallback).
+- **Frontend (`web/`):** HTML5 + CSS3 + JavaScript puro (sem etapa de build `npm`).
+- **Rede:** Tailscale (`tailscale serve`) para HTTPS automático, P2P sem abrir portas no roteador e identificação nativa dos amigos.
+
+---
+
+## Pré-requisitos (apenas no PC anfitrião)
+
+- **Windows 10/11**
+- **Rust** (`cargo` / `rustc`)
+- **FFmpeg** no `PATH` (com suporte a `ddagrab`; `h264_nvenc` recomendado para GPU NVIDIA)
+- **Tailscale** (opcional para testar localmente em `localhost`, necessário para acesso externo/celular com HTTPS e Gamepad API)
+- **Driver ViGEmBus** (para o Controle 2 virar um Xbox 360 real no Windows):
+  ```powershell
+  winget install Nefarius.ViGEmBus
+  ```
+  Ou baixe em [nefarius/ViGEmBus Releases](https://github.com/nefarius/ViGEmBus/releases).  
+  *(Sem o driver instalado, o servidor ainda sobe normalmente em modo telemetria para testes de vídeo e lobby.)*
+
+---
+
+## Configuração (`.env`)
+
+Nenhum dado pessoal ou endereço real fica fixo no código. Copie `.env.example` para `.env` e ajuste para o seu ambiente:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Principais variáveis:
+
+| Variável | Padrão | Descrição |
+| :--- | :--- | :--- |
+| `DEIXAJOGAR_PORT` | `7878` | Porta HTTP local do servidor |
+| `DEIXAJOGAR_BIND` | `0.0.0.0` | Interface de bind |
+| `DEIXAJOGAR_TAILSCALE_URL` | `https://seu-pc.sua-tailnet.ts.net:8443` | Link HTTPS exibido no Painel do Anfitrião |
+| `DEIXAJOGAR_TAILSCALE_HTTPS_PORT` | `8443` | Porta usada no comando sugerido do `tailscale serve` |
+| `DEIXAJOGAR_GAMES_FILE` | `games.json` | Arquivo JSON opcional com emuladores/jogos extras |
+| `DEIXAJOGAR_STEAM_PATHS` | *(vazio)* | Bibliotecas Steam adicionais separadas por `;` |
+| `DEIXAJOGAR_VIDEO_FPS` | `60` | FPS da captura FFmpeg (`15` a `120`) |
+| `DEIXAJOGAR_VIDEO_BITRATE` | `6000k` | Bitrate alvo do encoder |
+| `RUST_LOG` | `info,webrtc=warn,...` | Filtro de logs do `tracing` |
+
+---
+
+## Como rodar
+
+### Usando o script auxiliar (Windows PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-host.ps1
+```
+
+### Manualmente
+
+```powershell
+cargo run --release
+```
+
+Abra **http://127.0.0.1:7878/host.html** no PC anfitrião.
+
+### Expor para amigos via Tailscale Serve
+
+```powershell
+tailscale serve --bg --https=8443 http://127.0.0.1:7878
+```
+
+*(Usar uma porta dedicada como `8443` evita sobrescrever qualquer rota que você já tenha na porta `443`.)*
+
+Para desativar a rota depois:
+
+```powershell
+tailscale serve --https=8443 off
+```
+
+---
+
+## Jogos customizados (opcional)
+
+Crie `games.json` na raiz do projeto (ignorado pelo Git) para adicionar emuladores ou jogos fora da Steam:
+
+```json
+[
+  {
+    "name": "RetroArch",
+    "executable": "C:\\Caminho\\Para\\retroarch.exe"
+  }
+]
+```
+
+---
+
+## Testes
+
+```powershell
+cargo test
+```
+
+---
+
+## Segurança e privacidade
+
+- Rotas administrativas (`/host`, `/host.html`, `/host.js`, `/api/host/*`, `/ws/host`) aceitam **somente** conexões diretas em `127.0.0.1` / `::1` **sem** cabeçalhos de proxy (`Tailscale-User-Login`, `Tailscale-User-Name`, `X-Forwarded-For`, `Forwarded`). Qualquer acesso vindo pelo Tailscale recebe `403 Forbidden`.
+- O convidado **não** controla mouse nem teclado do Windows — apenas o Controle 2 virtual.
+- Botão **Encerrar Sessão (Kill Switch)** no painel fecha imediatamente a conexão WebRTC, encerra o FFmpeg e desplugga o controle virtual.
+
+---
+
+## Documentação adicional
+
+- **[ROADMAP.md](./ROADMAP.md)** — estado atual, **falhas conhecidas** e **próximos objetivos** do projeto.
+- **[AGENTS.md](./AGENTS.md)** — contexto técnico, escopo, mapa de customização e convenções para IAs e contribuidores.

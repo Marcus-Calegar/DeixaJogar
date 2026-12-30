@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>DeixaJogar — Jogando</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="player-body">
+  <main class="player-stage" id="playerStage">
+    <video id="remoteVideo" autoplay playsinline muted></video>
+    <div id="overlayMsg" class="player-overlay-msg">
+      <div>
+        <div class="spinner" id="overlaySpinner"></div>
+        <h2 id="overlayTitle" style="margin-bottom:6px;">Conectando ao PC do anfitrião...</h2>
+        <p id="overlayBody" class="muted">Estabelecendo vídeo em tempo real via WebRTC.</p>
+        <p id="overlayDetail" class="overlay-detail"></p>
+        <div class="overlay-actions">
+          <button id="playNowBtn" class="btn btn-success" style="display:none;">Tocar Vídeo</button>
+          <button id="retryBtn" class="btn" style="display:none;">Tentar Novamente</button>
+          <a id="backLobbyBtn" href="/" class="btn btn-secondary">Voltar ao Lobby</a>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Controle Virtual opcional para celular ou teste sem controle USB -->
+  <div id="virtualPad" class="virtual-pad hidden">
+    <div class="vpad-cluster">
+      <div></div>
+      <button class="vpad-btn" data-bit="1024">▲</button>
+      <div></div>
+      <button class="vpad-btn" data-bit="4096">◄</button>
+      <button class="vpad-btn" data-bit="128" style="font-size:11px;">STR</button>
+      <button class="vpad-btn" data-bit="8192">►</button>
+      <button class="vpad-btn" data-bit="16" style="font-size:11px;">LB</button>
+      <button class="vpad-btn" data-bit="2048">▼</button>
+      <button class="vpad-btn" data-bit="64" style="font-size:11px;">BCK</button>
+    </div>
+
+    <div class="vpad-cluster">
+      <div></div>
+      <button class="vpad-btn" data-bit="8" style="color:#facc15;">Y</button>
+      <div></div>
+      <button class="vpad-btn" data-bit="4" style="color:#60a5fa;">X</button>
+      <div></div>
+      <button class="vpad-btn" data-bit="2" style="color:#f87171;">B</button>
+      <button class="vpad-btn" data-bit="32" style="font-size:11px;">RB</button>
+      <button class="vpad-btn" data-bit="1" style="color:#4ade80;">A</button>
+      <div></div>
+    </div>
+  </div>
+
+  <footer class="player-bar">
+    <div class="player-stats">
+      <span id="rtcBadge" class="badge"><span class="dot"></span> WebRTC</span>
+      <span id="gamepadBadge" class="badge"><span class="dot"></span> Nenhum controle</span>
+      <span id="metricsText">Ping: -- ms · FPS: --</span>
+      <span id="encoderText" class="muted"></span>
+    </div>
+    <div class="player-controls">
+      <button id="toggleVPadBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Controle na Tela</button>
+      <button id="fullscreenBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Tela Cheia</button>
+      <a href="/" class="btn btn-danger" style="padding:8px 12px; font-size:13px;">Sair</a>
+    </div>
+  </footer>
+
+  <script src="/player.js"></script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeixaJogar — Lobby</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">DJ</div>
+        <div>
+          <h1>DeixaJogar</h1>
+          <p>Co-op local remoto direto no navegador</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span id="hostStatusBadge" class="badge"><span class="dot"></span> Conectando...</span>
+        <span id="vigemBadge" class="badge"><span class="dot"></span> Controle 2</span>
+        <a id="hostLink" href="/host.html" class="btn btn-secondary" style="display:none; padding:7px 14px; font-size:13px;">Painel do Anfitrião</a>
+      </div>
+    </header>
+
+    <section class="card hero">
+      <div>
+        <h2>Quer entrar como Controle 2?</h2>
+        <p>
+          Escolha um jogo abaixo ou peça para entrar na tela que já está aberta.
+          Assim que o anfitrião aceitar, o jogo abre aqui no navegador em tela cheia.
+        </p>
+        <div style="margin-top:18px; display:flex; gap:12px; flex-wrap:wrap;">
+          <button id="quickPlayBtn" class="btn btn-lg">Quero Jogar Agora (Tela Atual)</button>
+        </div>
+      </div>
+
+      <div class="identity-box">
+        <label class="field-label" for="guestNameInput">Seu nome</label>
+        <input id="guestNameInput" type="text" maxlength="60" placeholder="Ex.: João" />
+        <p id="identityHint" class="muted">Identificação automática quando acessado via Tailscale.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <h3>Jogos disponíveis</h3>
+        <input id="searchInput" type="search" placeholder="Filtrar jogos..." style="max-width:260px;" />
+      </div>
+      <div id="gamesGrid" class="games-grid"></div>
+    </section>
+  </div>
+
+  <!-- Modal de espera -->
+  <div id="waitModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div id="modalSpinner" class="spinner"></div>
+      <h3 id="modalTitle" style="margin-bottom:8px;">Aguardando aprovação...</h3>
+      <p id="modalBody" class="muted" style="margin-bottom:20px;">
+        O pedido foi enviado para o anfitrião. Não feche esta aba.
+      </p>
+      <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+        <a id="openPlayBtn" href="#" class="btn btn-success" style="display:none;">Abrir Jogo</a>
+        <button id="closeModalBtn" class="btn btn-secondary">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/lobby.js"></script>
+</body>
+</html>

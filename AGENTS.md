@@ -1,0 +1,77 @@
+# AGENTS.md — Guia de Contexto e Customização para IAs
+
+> **Importante:** Antes de planejar ou implementar qualquer alteração, leia **[ROADMAP.md](./ROADMAP.md)** para conhecer o estado atual, as **falhas conhecidas** e os **próximos objetivos** do projeto.
+
+---
+
+## 1. Contexto, escopo e objetivo
+
+- **Nome:** DeixaJogar
+- **Objetivo:** Plataforma open source (**em desenvolvimento**) feita para jogar **jogos offline e co-op local com amigos** (como um "Controle 2" remoto), sem que os convidados precisem instalar clientes no PC ou celular.
+- **Escopo atual (MVP):**
+  - **Host (Windows):** único binário em Rust que serve a interface web, gerencia pedidos de acesso com aprovação manual, captura a tela via FFmpeg, transmite vídeo via WebRTC e injeta apenas **Controle 2** via `ViGEmBus`.
+  - **Convidado (Navegador):** acessa via HTTPS pelo Tailscale (`tailscale serve`), escolhe a tela atual ou um jogo do catálogo, aguarda aprovação e joga em `/play.html` usando a **Gamepad API** (ou controle virtual touch).
+  - **Fora de escopo por enquanto:** jogos competitivos com anti-cheat de kernel, controle remoto de teclado/mouse do host e clientes nativos instalados no convidado.
+
+---
+
+## 2. Mapa do projeto (onde customizar cada coisa)
+
+O projeto foi organizado em módulos pequenos e frontend sem build para facilitar customizações rápidas por humanos ou IAs:
+
+| Caminho | Responsabilidade | O que customizar aqui |
+| :--- | :--- | :--- |
+| `src/config.rs` | Leitura de `.env` e `AppConfig` | Novas variáveis de ambiente, defaults seguros e validação |
+| `src/main.rs` | Bootstrap, banner e bind TCP | Inicialização, filtros de log (`RUST_LOG`) |
+| `src/state.rs` | Estado compartilhado (`AppState`), eventos broadcast e `is_local_host` | Regras de sessão, eventos WS e regras de segurança |
+| `src/api.rs` | Rotas REST e WebSockets (`axum 0.8`) | Novos endpoints, fluxo de aprovação/recusa, headers |
+| `src/games.rs` | Descoberta de jogos Steam + `games.json` | Novos launchers (Epic/GOG), filtros, `launch_game` |
+| `src/capture.rs` | Pipeline FFmpeg (`ddagrab` + `h264_nvenc` / `libx264`) | Resolução, codec, GOP, bitrate, reinício automático, áudio futuro |
+| `src/rtc.rs` | Negociação WebRTC (`webrtc 0.17`), ICE IPv4 e DataChannel `"gamepad"` | Perfis H.264/Opus, `SettingEngine`, canais de dados (ex.: rumble) |
+| `src/gamepad.rs` | Mapeamento W3C Gamepad -> `vigem-client` (Xbox 360) | Layout de botões, deadzones, futuros perfis DS4 |
+| `web/index.html` + `web/lobby.js` | Página do lobby (convidado) | Textos, filtros, visual dos cards de jogos, fluxo de espera |
+| `web/play.html` + `web/player.js` | Player WebRTC (estilo YouTube) | Controles na tela, overlay, métricas, reconexão |
+| `web/host.html` + `web/host.js` | Painel do Anfitrião (somente local) | Alerta sonoro, controles de sessão, visualizador do Controle 2 |
+| `web/styles.css` | Tema escuro e layout responsivo (`100dvh`) | Cores, tipografia, responsividade mobile |
+| `scripts/start-host.ps1` | Script de execução local (lê `.env`) | Automação de inicialização no Windows |
+| `.env.example` | Modelo de variáveis de ambiente | Documentar toda nova env var adicionada em `src/config.rs` |
+| `ROADMAP.md` | Estado, falhas conhecidas e próximos passos | Atualizar sempre que corrigir um bug ou concluir um objetivo |
+
+---
+
+## 3. Regras e convenções obrigatórias
+
+1. **TDD (Testes primeiro):**
+   - Antes de implementar uma nova função ou corrigir um bug de lógica, escreva o teste unitário (ou de integração) descrevendo o comportamento esperado, confirme a falha e só depois implemente a correção.
+   - Mantenha a suíte verde com `cargo test`.
+2. **Zero dados reais / pessoais no repositório:**
+   - Nunca faça commit de nomes reais de hosts Tailscale, IPs pessoais/LAN reais, caminhos absolutos de pastas do usuário, `.env` ou `games.json`.
+   - Qualquer configuração específica do ambiente deve entrar em `src/config.rs` e ser documentada em `.env.example`.
+   - Nos testes, use apenas endereços de exemplo/documentação (ex.: `100.64.0.10`, `192.168.1.10`, `198.51.100.10`, `seu-pc.sua-tailnet.ts.net`).
+3. **Segurança do Painel do Anfitrião:**
+   - Mantenha `/host`, `/host.html`, `/host.js`, `/api/host/*` e `/ws/host` protegidos por `is_local_host` (loopback puro **sem** `Tailscale-User-Login`, `Tailscale-User-Name`, `X-Forwarded-For` ou `Forwarded`).
+   - Nunca execute comandos arbitrários vindos do cliente; `launch_game` só pode abrir entradas confiáveis do catálogo do host.
+4. **Cuidados técnicos já aprendidos (evitar regressões):**
+   - **`axum 0.8`:** parâmetros de rota usam `{id}`, nunca `:id`.
+   - **`webrtc 0.17`:** não atualizar às cegas para `0.21+` (API Sans-I/O incompatível). Mantenha sanitização de `sdpMid: ""`, filtro `NetworkType::Udp4` + `is_usable_ice_ipv4` e `gathering_complete_promise()` na `SDP Answer`.
+   - **Gamepad W3C → XInput:** na Web Gamepad API, eixo Y `-1.0` é **cima**; no XInput, `thumb_ly/ry` positivo é **cima** (mantenha a inversão em `src/gamepad.rs`).
+   - **Mobile CSS:** preserve `height: 100dvh` e os botões de recuperação no overlay de `/play.html` para que o usuário nunca fique preso no celular.
+   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/play.html` e `web/host.html`.
+5. **Atualização contínua:**
+   - Sempre que adicionar variável de ambiente, atualize `.env.example` e `README.md`.
+   - Sempre que resolver uma falha conhecida ou concluir uma etapa, atualize **`ROADMAP.md`**.
+
+---
+
+## 4. Comandos úteis
+
+```powershell
+# Rodar todos os testes unitários e de negociação WebRTC
+cargo test
+
+# Compilar versão otimizada para menor latência
+cargo build --release
+
+# Executar localmente carregando .env
+powershell -ExecutionPolicy Bypass -File .\scripts\start-host.ps1
+```

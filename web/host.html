@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeixaJogar — Painel do Anfitrião</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">DJ</div>
+        <div>
+          <h1>Painel do Anfitrião</h1>
+          <p>Acesso exclusivo local (127.0.0.1)</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span id="hostConnBadge" class="badge"><span class="dot"></span> WebSocket</span>
+        <span id="vigemStatusBadge" class="badge"><span class="dot"></span> ViGEmBus</span>
+        <a href="/" class="btn btn-secondary" style="padding:7px 14px; font-size:13px;">Abrir Lobby</a>
+      </div>
+    </header>
+
+    <div class="host-grid">
+      <div class="stack">
+        <!-- Sessão Ativa -->
+        <section class="card">
+          <div class="section-header">
+            <h3>Sessão Ativa</h3>
+            <button id="killBtn" class="btn btn-danger" disabled>Encerrar Sessão (Kill Switch)</button>
+          </div>
+          <div id="activeSessionBox" class="muted">Nenhuma sessão ativa no momento.</div>
+        </section>
+
+        <!-- Solicitações Pendentes -->
+        <section class="card">
+          <div class="section-header">
+            <h3>Solicitações Pendentes</h3>
+            <span id="pendingCount" class="badge">0</span>
+          </div>
+          <div id="requestsList" class="stack">
+            <p class="muted">Nenhum amigo pediu para jogar ainda.</p>
+          </div>
+        </section>
+
+        <!-- Visualizador do Controle 2 -->
+        <section class="card">
+          <div class="section-header">
+            <h3>Controle 2 em Tempo Real</h3>
+            <span class="muted">Telemetria via WebRTC DataChannel</span>
+          </div>
+          <div class="pad-viz">
+            <div class="pad-side">
+              <div class="muted" style="font-size:11px;">LT</div>
+              <div class="trigger-bar"><div id="ltBar" class="trigger-fill"></div></div>
+              <div class="stick-box"><div id="lStickDot" class="stick-dot"></div></div>
+              <div class="face-grid">
+                <div></div><span class="btn-pill" data-viz-bit="1024">▲</span><div></div>
+                <span class="btn-pill" data-viz-bit="4096">◄</span><div></div><span class="btn-pill" data-viz-bit="8192">►</span>
+                <div></div><span class="btn-pill" data-viz-bit="2048">▼</span><div></div>
+              </div>
+            </div>
+
+            <div class="pad-center">
+              <div class="small-row">
+                <span class="btn-pill" data-viz-bit="16">LB</span>
+                <span class="btn-pill" data-viz-bit="32">RB</span>
+              </div>
+              <div class="small-row">
+                <span class="btn-pill" data-viz-bit="64">BACK</span>
+                <span class="btn-pill" data-viz-bit="16384">XBOX</span>
+                <span class="btn-pill" data-viz-bit="128">START</span>
+              </div>
+              <div class="small-row">
+                <span class="btn-pill" data-viz-bit="256">L3</span>
+                <span class="btn-pill" data-viz-bit="512">R3</span>
+              </div>
+            </div>
+
+            <div class="pad-side">
+              <div class="muted" style="font-size:11px;">RT</div>
+              <div class="trigger-bar"><div id="rtBar" class="trigger-fill"></div></div>
+              <div class="face-grid">
+                <div></div><span class="btn-pill" data-viz-bit="8">Y</span><div></div>
+                <span class="btn-pill" data-viz-bit="4">X</span><div></div><span class="btn-pill" data-viz-bit="2">B</span>
+                <div></div><span class="btn-pill" data-viz-bit="1">A</span><div></div>
+              </div>
+              <div class="stick-box"><div id="rStickDot" class="stick-dot"></div></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <!-- Status ViGEmBus -->
+        <section class="card">
+          <h3 style="margin-bottom:10px;">Driver ViGEmBus (Controle Xbox 360 Virtual)</h3>
+          <div id="vigemAlert" class="alert">Verificando...</div>
+        </section>
+
+        <!-- Tailscale Serve -->
+        <section class="card">
+          <h3 style="margin-bottom:8px;">Compartilhar com Amigos via Tailscale</h3>
+          <p class="muted">
+            Para não mexer na sua rota atual da porta 443, exponha o DeixaJogar na porta HTTPS <strong>8443</strong>:
+          </p>
+          <div class="code-row">
+            <code id="tsCmdCode">tailscale serve --bg --https=8443 http://127.0.0.1:7878</code>
+            <button class="btn btn-secondary" data-copy="tsCmdCode" style="padding:8px 12px; font-size:12px;">Copiar</button>
+          </div>
+          <p class="muted" style="margin-top:14px;">Link para enviar aos amigos:</p>
+          <div class="code-row">
+            <code id="tsUrlCode">https://seu-pc.sua-tailnet.ts.net:8443</code>
+            <button class="btn btn-secondary" data-copy="tsUrlCode" style="padding:8px 12px; font-size:12px;">Copiar</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="/host.js"></script>
+</body>
+</html>

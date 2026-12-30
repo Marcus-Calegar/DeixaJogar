@@ -1,0 +1,687 @@
+use crate::capture::VideoPipeline;
+use crate::gamepad::GamepadPacket;
+use crate::state::{AppState, HostEvent, LobbyEvent};
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex};
+use tracing::{debug, info, warn};
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::{APIBuilder, API};
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::network_type::NetworkType;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+use webrtc::track::track_local::TrackLocal;
+
+const H264_PROFILES: &[(&str, u8)] = &[
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        96,
+    ),
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+        102,
+    ),
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e02a",
+        104,
+    ),
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f",
+        114,
+    ),
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a",
+        120,
+    ),
+    (
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+        123,
+    ),
+];
+
+pub fn is_usable_ice_ipv4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() && !v4.is_multicast()
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub fn sanitize_ice_candidate_init(mut init: RTCIceCandidateInit) -> RTCIceCandidateInit {
+    if init.sdp_mid.as_deref() == Some("") {
+        init.sdp_mid = None;
+    }
+    if init.sdp_mline_index.is_none() {
+        init.sdp_mline_index = Some(0);
+    }
+    init
+}
+
+pub fn build_webrtc_api() -> Result<API, String> {
+    let mut media_engine = MediaEngine::default();
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+
+    for &(fmtp, pt) in H264_PROFILES {
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: video_rtcp_feedback.clone(),
+                    },
+                    payload_type: pt,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )
+            .map_err(|e| format!("Falha ao registrar codec H.264 ({fmtp}): {e}"))?;
+    }
+
+    let mut setting_engine = SettingEngine::default();
+    setting_engine.set_network_types(vec![NetworkType::Udp4]);
+    setting_engine.set_ip_filter(Box::new(is_usable_ice_ipv4));
+
+    let mut registry = Registry::new();
+    registry = register_default_interceptors(registry, &mut media_engine)
+        .map_err(|e| format!("Falha ao registrar interceptors WebRTC: {e}"))?;
+
+    Ok(APIBuilder::new()
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine)
+        .build())
+}
+
+pub fn create_video_track() -> Arc<TrackLocalStaticRTP> {
+    Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: "".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        "video".to_owned(),
+        "deixajogar-stream".to_owned(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientSignal {
+    Offer { sdp: String },
+    Candidate { candidate: RTCIceCandidateInit },
+    Ping { ts: f64 },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerSignal {
+    Answer { sdp: String },
+    Candidate { candidate: RTCIceCandidateInit },
+    Pong { ts: f64 },
+    EncoderInfo { encoder: String },
+    SessionEnded { reason: String },
+    Error { message: String },
+}
+
+pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_token: String) {
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerSignal>();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&msg) {
+                if ws_sender.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let api = match build_webrtc_api() {
+        Ok(api) => api,
+        Err(message) => {
+            let _ = out_tx.send(ServerSignal::Error { message });
+            writer_task.abort();
+            return;
+        }
+    };
+
+    let pc = match api.new_peer_connection(RTCConfiguration::default()).await {
+        Ok(pc) => Arc::new(pc),
+        Err(e) => {
+            let _ = out_tx.send(ServerSignal::Error {
+                message: format!("Falha ao criar PeerConnection: {e}"),
+            });
+            writer_task.abort();
+            return;
+        }
+    };
+
+    // Anexa PeerConnection à sessão ativa (permite Kill Switch imediato)
+    {
+        let mut active = state.active_session.write().await;
+        match active.as_mut() {
+            Some(session) if session.info.token == session_token => {
+                if let Some(old_pc) = session.peer_connection.replace(Arc::clone(&pc)) {
+                    let _ = old_pc.close().await;
+                }
+            }
+            _ => {
+                let _ = out_tx.send(ServerSignal::SessionEnded {
+                    reason: "Sessão inválida ou encerrada.".to_string(),
+                });
+                let _ = pc.close().await;
+                drop(out_tx);
+                let _ = writer_task.await;
+                return;
+            }
+        }
+    }
+
+    // Track de vídeo H.264 compatível com qualquer perfil negociado pelo navegador
+    let video_track = create_video_track();
+
+    let rtp_sender = match pc
+        .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+    {
+        Ok(sender) => sender,
+        Err(e) => {
+            let _ = out_tx.send(ServerSignal::Error {
+                message: format!("Falha ao adicionar track de vídeo: {e}"),
+            });
+            let _ = pc.close().await;
+            writer_task.abort();
+            return;
+        }
+    };
+
+    // Task obrigatória para drenar pacotes RTCP (evita travamentos/timeouts)
+    tokio::spawn(async move {
+        let mut rtcp_buf = vec![0u8; 1500];
+        while let Ok((_, _)) = rtp_sender.read(&mut rtcp_buf).await {}
+    });
+
+    // Inicia ou reutiliza pipeline FFmpeg e conecta o track
+    let encoder_name = {
+        let mut cap_guard = state.capture.lock().await;
+        if cap_guard.is_none() {
+            match VideoPipeline::start(
+                state.config.video_fps,
+                state.config.video_bitrate.clone(),
+            )
+            .await
+            {
+                Ok(p) => {
+                    *cap_guard = Some(p);
+                }
+                Err(err) => {
+                    warn!("Pipeline de vídeo não pôde iniciar: {err}");
+                    let _ = out_tx.send(ServerSignal::Error { message: err });
+                }
+            }
+        }
+        if let Some(pipeline) = cap_guard.as_ref() {
+            pipeline.add_track(Arc::clone(&video_track)).await;
+            Some(pipeline.encoder_name().to_string())
+        } else {
+            None
+        }
+    };
+
+    if let Some(encoder) = encoder_name {
+        let _ = out_tx.send(ServerSignal::EncoderInfo { encoder });
+    }
+
+    // Trickle ICE do servidor para o navegador (sanitizando sdpMid vazio)
+    let out_ice = out_tx.clone();
+    pc.on_ice_candidate(Box::new(move |candidate| {
+        let out_ice = out_ice.clone();
+        Box::pin(async move {
+            if let Some(c) = candidate {
+                if let Ok(init) = c.to_json() {
+                    let sanitized = sanitize_ice_candidate_init(init);
+                    debug!("Enviando ICE candidate: {}", sanitized.candidate);
+                    let _ = out_ice.send(ServerSignal::Candidate {
+                        candidate: sanitized,
+                    });
+                }
+            }
+        })
+    }));
+
+    // DataChannel do controle virtual ("gamepad")
+    let state_dc = Arc::clone(&state);
+    pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        let label = dc.label().to_owned();
+        let state_inner = Arc::clone(&state_dc);
+        Box::pin(async move {
+            if label != "gamepad" {
+                debug!("DataChannel ignorado: {label}");
+                return;
+            }
+            info!("DataChannel 'gamepad' conectado!");
+            state_inner.gamepad.plug_in();
+
+            let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let state_msg = Arc::clone(&state_inner);
+                let last_emit = Arc::clone(&last_emit);
+                Box::pin(async move {
+                    if let Ok(packet) = serde_json::from_slice::<GamepadPacket>(&msg.data) {
+                        state_msg.gamepad.update(packet.clone());
+                        // Telemetria throttled (~30 Hz) para o dashboard do host
+                        let mut last = last_emit.lock().await;
+                        if last.elapsed() >= Duration::from_millis(33) {
+                            *last = Instant::now();
+                            let _ = state_msg.host_tx.send(HostEvent::GamepadState { packet });
+                        }
+                    }
+                })
+            }));
+        })
+    }));
+
+    // Monitoramento de estado da conexão WebRTC
+    let state_conn = Arc::clone(&state);
+    let token_conn = session_token.clone();
+    let (done_tx, mut done_rx) = mpsc::channel::<String>(1);
+    let done_tx_pc = done_tx.clone();
+    pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+        let state_conn = Arc::clone(&state_conn);
+        let token_conn = token_conn.clone();
+        let done_tx_pc = done_tx_pc.clone();
+        Box::pin(async move {
+            info!("Estado WebRTC: {s}");
+            match s {
+                RTCPeerConnectionState::Connected => {
+                    let mut active = state_conn.active_session.write().await;
+                    if let Some(session) = active.as_mut() {
+                        if session.info.token == token_conn {
+                            session.info.connected = true;
+                            session.rtc_connected = true;
+                        }
+                    }
+                    drop(active);
+                    state_conn.emit_state_snapshot().await;
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    let _ = done_tx_pc
+                        .try_send(format!("Conexão WebRTC encerrada ({s})"));
+                }
+                _ => {}
+            }
+        })
+    }));
+
+    // Notifica este WebSocket se o host acionar Kill Switch
+    let mut lobby_rx = state.lobby_tx.subscribe();
+    let token_kill = session_token.clone();
+    let out_kill = out_tx.clone();
+    let kill_task = tokio::spawn(async move {
+        while let Ok(event) = lobby_rx.recv().await {
+            if let LobbyEvent::SessionEnded {
+                session_token,
+                reason,
+            } = event
+            {
+                if session_token == token_kill {
+                    let _ = out_kill.send(ServerSignal::SessionEnded { reason });
+                    let _ = done_tx.try_send("session_ended".to_string());
+                    break;
+                }
+            }
+        }
+    });
+
+    // Fila de ICE candidates que chegarem antes do set_remote_description
+    let mut pending_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut remote_desc_set = false;
+
+    loop {
+        tokio::select! {
+            _ = done_rx.recv() => {
+                break;
+            }
+            maybe_msg = ws_receiver.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                let text = match msg {
+                    Message::Text(t) => t.to_string(),
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+                };
+
+                let signal: ClientSignal = match serde_json::from_str(&text) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        debug!("Mensagem de sinalização inválida: {e}");
+                        continue;
+                    }
+                };
+
+                match signal {
+                    ClientSignal::Ping { ts } => {
+                        let _ = out_tx.send(ServerSignal::Pong { ts });
+                    }
+                    ClientSignal::Offer { sdp } => {
+                        let offer = match RTCSessionDescription::offer(sdp) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                let _ = out_tx.send(ServerSignal::Error {
+                                    message: format!("SDP Offer inválido: {e}"),
+                                });
+                                continue;
+                            }
+                        };
+                        if let Err(e) = pc.set_remote_description(offer).await {
+                            let _ = out_tx.send(ServerSignal::Error {
+                                message: format!("Erro ao aplicar SDP Offer: {e}"),
+                            });
+                            continue;
+                        }
+                        remote_desc_set = true;
+
+                        for cand in pending_candidates.drain(..) {
+                            let cand = sanitize_ice_candidate_init(cand);
+                            if let Err(e) = pc.add_ice_candidate(cand).await {
+                                warn!("Erro ao aplicar ICE candidate enfileirado: {e}");
+                            }
+                        }
+
+                        match pc.create_answer(None).await {
+                            Ok(answer) => {
+                                let mut gather_complete = pc.gathering_complete_promise().await;
+                                if let Err(e) = pc.set_local_description(answer).await {
+                                    let _ = out_tx.send(ServerSignal::Error {
+                                        message: format!("Erro ao aplicar SDP Answer: {e}"),
+                                    });
+                                    continue;
+                                }
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    gather_complete.recv(),
+                                )
+                                .await;
+
+                                let final_sdp = pc
+                                    .local_description()
+                                    .await
+                                    .map(|d| d.sdp)
+                                    .unwrap_or_default();
+                                let cand_count = final_sdp
+                                    .lines()
+                                    .filter(|l| l.starts_with("a=candidate:"))
+                                    .count();
+                                let codec_line = final_sdp
+                                    .lines()
+                                    .find(|l| l.contains("H264/90000"))
+                                    .unwrap_or("desconhecido");
+                                let fmtp_line = final_sdp
+                                    .lines()
+                                    .find(|l| l.starts_with("a=fmtp:"))
+                                    .unwrap_or("");
+                                info!(
+                                    "Enviando SDP Answer com {cand_count} candidate(s) IPv4 | {codec_line} | {fmtp_line}"
+                                );
+                                let _ = out_tx.send(ServerSignal::Answer { sdp: final_sdp });
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(ServerSignal::Error {
+                                    message: format!("Erro ao criar SDP Answer: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    ClientSignal::Candidate { candidate } => {
+                        let candidate = sanitize_ice_candidate_init(candidate);
+                        if remote_desc_set {
+                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                warn!("Erro ao adicionar ICE candidate: {e}");
+                            }
+                        } else {
+                            pending_candidates.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Limpeza ao encerrar WebSocket / sessão
+    kill_task.abort();
+    {
+        let mut cap_guard = state.capture.lock().await;
+        if let Some(pipeline) = cap_guard.as_ref() {
+            pipeline.remove_track(&video_track).await;
+            if pipeline.track_count().await == 0 {
+                if let Some(p) = cap_guard.take() {
+                    p.stop().await;
+                }
+            }
+        }
+    }
+
+    let _ = pc.close().await;
+
+    // Se essa sessão ainda for a ativa, libera o controle virtual e limpa o estado
+    let is_still_same = {
+        let active = state.active_session.read().await;
+        active
+            .as_ref()
+            .map(|s| s.info.token == session_token)
+            .unwrap_or(false)
+    };
+    if is_still_same {
+        state.stop_active_session("O convidado desconectou.").await;
+    } else {
+        state.gamepad.unplug();
+    }
+
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+    use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+
+    #[test]
+    fn test_sanitize_ice_candidate_replaces_empty_sdp_mid() {
+        let raw = RTCIceCandidateInit {
+            candidate: "candidate:1 1 UDP 2130706431 100.64.0.10 50000 typ host".to_string(),
+            sdp_mid: Some("".to_string()),
+            sdp_mline_index: None,
+            username_fragment: None,
+        };
+        let sanitized = sanitize_ice_candidate_init(raw);
+        assert_eq!(sanitized.sdp_mid, None);
+        assert_eq!(sanitized.sdp_mline_index, Some(0));
+
+        let with_mid = RTCIceCandidateInit {
+            candidate: "candidate:2 1 UDP 2130706431 192.168.1.10 50001 typ host".to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+            username_fragment: None,
+        };
+        let kept = sanitize_ice_candidate_init(with_mid);
+        assert_eq!(kept.sdp_mid, Some("0".to_string()));
+        assert_eq!(kept.sdp_mline_index, Some(0));
+    }
+
+    #[test]
+    fn test_is_usable_ice_ipv4_filters_invalid_and_ipv6() {
+        // Válidos: Tailscale (RFC 6598), LAN (RFC 1918) e documentação (RFC 5737)
+        assert!(is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))));
+        assert!(is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
+
+        // Inválidos: loopback, link-local APIPA, unspecified, multicast e qualquer IPv6
+        assert!(!is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(169, 254, 14, 130))));
+        assert!(!is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+        assert!(!is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+        assert!(!is_usable_ice_ipv4(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_usable_ice_ipv4(IpAddr::V6(
+            "fe80::1".parse().unwrap()
+        )));
+        assert!(!is_usable_ice_ipv4(IpAddr::V6(
+            "2804:2488::1".parse().unwrap()
+        )));
+    }
+
+    async fn run_offer_answer_for_profile(fmtp: &str) {
+        let mut client_me = MediaEngine::default();
+        client_me
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: 102,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )
+            .expect("client codec");
+        let client_api = APIBuilder::new().with_media_engine(client_me).build();
+        let client_pc = client_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("client pc");
+        client_pc
+            .add_transceiver_from_kind(
+                RTPCodecType::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+            .expect("transceiver");
+        let _dc = client_pc
+            .create_data_channel("gamepad", None)
+            .await
+            .expect("dc");
+        let offer = client_pc.create_offer(None).await.expect("offer");
+        client_pc
+            .set_local_description(offer.clone())
+            .await
+            .expect("set local offer");
+
+        let server_api = build_webrtc_api().expect("server api");
+        let server_pc = server_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("server pc");
+        let track = create_video_track();
+        server_pc
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .expect("add_track should succeed");
+
+        server_pc
+            .set_remote_description(offer)
+            .await
+            .expect("server set remote offer");
+        let mut gather_complete = server_pc.gathering_complete_promise().await;
+        let answer = server_pc.create_answer(None).await.expect("create answer");
+        server_pc
+            .set_local_description(answer)
+            .await
+            .expect("set local answer");
+        let _ = tokio::time::timeout(Duration::from_secs(3), gather_complete.recv()).await;
+
+        let local = server_pc
+            .local_description()
+            .await
+            .expect("local desc after gather");
+        let sdp = local.sdp.clone();
+
+        assert!(sdp.contains("H264/90000"), "SDP sem H264/90000 para {fmtp}");
+        assert!(
+            sdp.contains("m=video ") && !sdp.contains("m=video 0 "),
+            "m=video rejeitado para {fmtp}:\n{sdp}"
+        );
+
+        let candidate_lines: Vec<&str> = sdp
+            .lines()
+            .filter(|l| l.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            !candidate_lines.is_empty(),
+            "Answer sem a=candidate IPv4 embutidos:\n{sdp}"
+        );
+        for line in &candidate_lines {
+            assert!(!line.contains("169.254."), "Candidate APIPA inesperado: {line}");
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 5 {
+                let ip: IpAddr = parts[4].parse().expect("IP válido no candidate");
+                assert!(ip.is_ipv4(), "Esperado apenas IPv4, recebeu: {line}");
+            }
+        }
+
+        // Garante que o cliente aceita a Answer do servidor
+        client_pc
+            .set_remote_description(local)
+            .await
+            .expect("client deve aceitar Answer do servidor");
+
+        let _ = server_pc.close().await;
+        let _ = client_pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_webrtc_answer_negotiates_h264_and_embeds_ipv4_candidates() {
+        // Perfil típico do Android Chrome (42001f) e perfil Constrained Baseline (42e01f)
+        run_offer_answer_for_profile("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f").await;
+        run_offer_answer_for_profile("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f").await;
+    }
+}

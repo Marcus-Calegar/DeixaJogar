@@ -1,0 +1,6 @@
+/target
+.env
+.env.local
+games.json
+games.local.json
+*.log
