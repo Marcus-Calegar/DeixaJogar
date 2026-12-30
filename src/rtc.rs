@@ -1,6 +1,6 @@
-use crate::capture::VideoPipeline;
-use crate::gamepad::GamepadPacket;
-use crate::state::{AppState, HostEvent, LobbyEvent};
+use crate::capture::{CaptureSettings, VideoPipeline};
+use crate::gamepad::{GamepadMessage, SequenceGate};
+use crate::state::{AppState, ConnectionEnd, HostEvent};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,7 @@ enum ClientSignal {
     Offer { sdp: String },
     Candidate { candidate: RTCIceCandidateInit },
     Ping { ts: f64 },
+    Leave,
 }
 
 #[derive(Debug, Serialize)]
@@ -159,6 +160,7 @@ enum ServerSignal {
     Pong { ts: f64 },
     EncoderInfo { encoder: String },
     SessionEnded { reason: String },
+    Replaced,
     Error { message: String },
 }
 
@@ -166,7 +168,7 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerSignal>();
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if let Ok(json) = serde_json::to_string(&msg) {
                 if ws_sender.send(Message::Text(json.into())).await.is_err() {
@@ -180,7 +182,8 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
         Ok(api) => api,
         Err(message) => {
             let _ = out_tx.send(ServerSignal::Error { message });
-            writer_task.abort();
+            drop(out_tx);
+            let _ = writer_task.await;
             return;
         }
     };
@@ -191,31 +194,22 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             let _ = out_tx.send(ServerSignal::Error {
                 message: format!("Falha ao criar PeerConnection: {e}"),
             });
-            writer_task.abort();
+            drop(out_tx);
+            let _ = writer_task.await;
             return;
         }
     };
 
-    // Anexa PeerConnection à sessão ativa (permite Kill Switch imediato)
-    {
-        let mut active = state.active_session.write().await;
-        match active.as_mut() {
-            Some(session) if session.info.token == session_token => {
-                if let Some(old_pc) = session.peer_connection.replace(Arc::clone(&pc)) {
-                    let _ = old_pc.close().await;
-                }
-            }
-            _ => {
-                let _ = out_tx.send(ServerSignal::SessionEnded {
-                    reason: "Sessão inválida ou encerrada.".to_string(),
-                });
-                let _ = pc.close().await;
-                drop(out_tx);
-                let _ = writer_task.await;
-                return;
-            }
-        }
-    }
+    // Vira a conexão corrente da sessão (permite Kill Switch imediato e troca de conexão)
+    let Some((conn_id, mut end_rx)) = state.attach_connection(&session_token, &pc).await else {
+        let _ = out_tx.send(ServerSignal::SessionEnded {
+            reason: "Sessão inválida ou encerrada.".to_string(),
+        });
+        let _ = pc.close().await;
+        drop(out_tx);
+        let _ = writer_task.await;
+        return;
+    };
 
     // Track de vídeo H.264 compatível com qualquer perfil negociado pelo navegador
     let video_track = create_video_track();
@@ -230,7 +224,9 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                 message: format!("Falha ao adicionar track de vídeo: {e}"),
             });
             let _ = pc.close().await;
-            writer_task.abort();
+            state.detach_connection(conn_id).await;
+            drop(out_tx);
+            let _ = writer_task.await;
             return;
         }
     };
@@ -245,10 +241,12 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     let encoder_name = {
         let mut cap_guard = state.capture.lock().await;
         if cap_guard.is_none() {
-            match VideoPipeline::start(
-                state.config.video_fps,
-                state.config.video_bitrate.clone(),
-            )
+            match VideoPipeline::start(CaptureSettings {
+                program: "ffmpeg".to_string(),
+                fps: state.config.video_fps,
+                bitrate: state.config.video_bitrate.clone(),
+                max_height: state.config.video_max_height,
+            })
             .await
             {
                 Ok(p) => {
@@ -300,14 +298,22 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                 return;
             }
             info!("DataChannel 'gamepad' conectado!");
-            state_inner.gamepad.plug_in();
 
+            let gate = Arc::new(std::sync::Mutex::new(SequenceGate::default()));
             let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
                 let state_msg = Arc::clone(&state_inner);
                 let last_emit = Arc::clone(&last_emit);
+                let gate = Arc::clone(&gate);
                 Box::pin(async move {
-                    if let Ok(packet) = serde_json::from_slice::<GamepadPacket>(&msg.data) {
+                    // Conexão substituída ou encerrada perde o controle na hora
+                    if !state_msg.is_current_connection(conn_id) {
+                        return;
+                    }
+                    if let Ok(GamepadMessage { seq, packet }) = serde_json::from_slice(&msg.data) {
+                        if !gate.lock().unwrap().accept(seq) {
+                            return;
+                        }
                         state_msg.gamepad.update(packet.clone());
                         // Telemetria throttled (~30 Hz) para o dashboard do host
                         let mut last = last_emit.lock().await;
@@ -323,26 +329,15 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
 
     // Monitoramento de estado da conexão WebRTC
     let state_conn = Arc::clone(&state);
-    let token_conn = session_token.clone();
-    let (done_tx, mut done_rx) = mpsc::channel::<String>(1);
-    let done_tx_pc = done_tx.clone();
+    let (done_tx_pc, mut done_rx) = mpsc::channel::<String>(1);
     pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
         let state_conn = Arc::clone(&state_conn);
-        let token_conn = token_conn.clone();
         let done_tx_pc = done_tx_pc.clone();
         Box::pin(async move {
             info!("Estado WebRTC: {s}");
             match s {
                 RTCPeerConnectionState::Connected => {
-                    let mut active = state_conn.active_session.write().await;
-                    if let Some(session) = active.as_mut() {
-                        if session.info.token == token_conn {
-                            session.info.connected = true;
-                            session.rtc_connected = true;
-                        }
-                    }
-                    drop(active);
-                    state_conn.emit_state_snapshot().await;
+                    state_conn.mark_connected(conn_id).await;
                 }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                     let _ = done_tx_pc
@@ -353,32 +348,20 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
         })
     }));
 
-    // Notifica este WebSocket se o host acionar Kill Switch
-    let mut lobby_rx = state.lobby_tx.subscribe();
-    let token_kill = session_token.clone();
-    let out_kill = out_tx.clone();
-    let kill_task = tokio::spawn(async move {
-        while let Ok(event) = lobby_rx.recv().await {
-            if let LobbyEvent::SessionEnded {
-                session_token,
-                reason,
-            } = event
-            {
-                if session_token == token_kill {
-                    let _ = out_kill.send(ServerSignal::SessionEnded { reason });
-                    let _ = done_tx.try_send("session_ended".to_string());
-                    break;
-                }
-            }
-        }
-    });
-
     // Fila de ICE candidates que chegarem antes do set_remote_description
     let mut pending_candidates: Vec<RTCIceCandidateInit> = Vec::new();
     let mut remote_desc_set = false;
 
     loop {
         tokio::select! {
+            end = &mut end_rx => {
+                let _ = out_tx.send(match end {
+                    Ok(ConnectionEnd::Replaced) => ServerSignal::Replaced,
+                    Ok(ConnectionEnd::SessionEnded(reason)) => ServerSignal::SessionEnded { reason },
+                    Err(_) => ServerSignal::SessionEnded { reason: "Sessão encerrada.".to_string() },
+                });
+                break;
+            }
             _ = done_rx.recv() => {
                 break;
             }
@@ -403,6 +386,9 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                 match signal {
                     ClientSignal::Ping { ts } => {
                         let _ = out_tx.send(ServerSignal::Pong { ts });
+                    }
+                    ClientSignal::Leave => {
+                        state.leave_session(conn_id).await;
                     }
                     ClientSignal::Offer { sdp } => {
                         let offer = match RTCSessionDescription::offer(sdp) {
@@ -489,7 +475,6 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     }
 
     // Limpeza ao encerrar WebSocket / sessão
-    kill_task.abort();
     {
         let mut cap_guard = state.capture.lock().await;
         if let Some(pipeline) = cap_guard.as_ref() {
@@ -504,22 +489,17 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
 
     let _ = pc.close().await;
 
-    // Se essa sessão ainda for a ativa, libera o controle virtual e limpa o estado
-    let is_still_same = {
-        let active = state.active_session.read().await;
-        active
-            .as_ref()
-            .map(|s| s.info.token == session_token)
-            .unwrap_or(false)
-    };
-    if is_still_same {
-        state.stop_active_session("O convidado desconectou.").await;
-    } else {
-        state.gamepad.unplug();
-    }
+    // Só tem efeito se esta ainda for a conexão corrente: solta os botões e abre o prazo de retorno
+    state.detach_connection(conn_id).await;
 
+    // Callbacks do PeerConnection ainda seguram cópias de `out_tx`: não espere por elas para sempre
     drop(out_tx);
-    let _ = writer_task.await;
+    if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 #[cfg(test)]

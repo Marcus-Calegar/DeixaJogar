@@ -1,10 +1,54 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+#[cfg(windows)]
 use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
+#[cfg(not(windows))]
+use xinput_types::{XButtons, XGamepad};
+
+/// Sem pacotes por este tempo, o controle volta ao neutro (rede caiu, aba em segundo plano...).
+pub const SILENCE_LIMIT: Duration = Duration::from_millis(300);
+
+/// Tipos equivalentes aos do `vigem-client`, que só compila no Windows. Permitem testar o restante
+/// do servidor em outros sistemas; lá o controle roda sempre em modo telemetria.
+#[cfg(not(windows))]
+mod xinput_types {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct XButtons {
+        pub raw: u16,
+    }
+    impl XButtons {
+        pub const UP: u16 = 0x0001;
+        pub const DOWN: u16 = 0x0002;
+        pub const LEFT: u16 = 0x0004;
+        pub const RIGHT: u16 = 0x0008;
+        pub const START: u16 = 0x0010;
+        pub const BACK: u16 = 0x0020;
+        pub const LTHUMB: u16 = 0x0040;
+        pub const RTHUMB: u16 = 0x0080;
+        pub const LB: u16 = 0x0100;
+        pub const RB: u16 = 0x0200;
+        pub const GUIDE: u16 = 0x0400;
+        pub const A: u16 = 0x1000;
+        pub const B: u16 = 0x2000;
+        pub const X: u16 = 0x4000;
+        pub const Y: u16 = 0x8000;
+    }
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct XGamepad {
+        pub buttons: XButtons,
+        pub left_trigger: u8,
+        pub right_trigger: u8,
+        pub thumb_lx: i16,
+        pub thumb_ly: i16,
+        pub thumb_rx: i16,
+        pub thumb_ry: i16,
+    }
+}
 
 // Bitmask compatível com o mapeamento W3C Standard Gamepad enviado pelo navegador
 pub const BIT_A: u16 = 1 << 0;
@@ -41,9 +85,86 @@ pub struct GamepadPacket {
     pub ry: f32,
 }
 
+/// Mensagem do DataChannel: estado do controle + número de sequência.
+#[derive(Debug, Deserialize)]
+pub struct GamepadMessage {
+    #[serde(default)]
+    pub seq: Option<u32>,
+    #[serde(flatten)]
+    pub packet: GamepadPacket,
+}
+
+/// O canal não garante ordem: descarta pacotes repetidos ou mais antigos que o último aplicado.
+#[derive(Debug, Default)]
+pub struct SequenceGate {
+    last: Option<u32>,
+}
+
+impl SequenceGate {
+    pub fn accept(&mut self, seq: Option<u32>) -> bool {
+        let (Some(new), Some(last)) = (seq, self.last) else {
+            self.last = seq.or(self.last);
+            // Depois de ver pacotes numerados, um sem número não tem como ser ordenado
+            return seq.is_some() || self.last.is_none();
+        };
+        let newer = (new.wrapping_sub(last) as i32) > 0;
+        if newer {
+            self.last = Some(new);
+        }
+        newer
+    }
+}
+
+/// Controle virtual já plugado. Soltar o valor (`drop`) despluga.
+trait VirtualPad {
+    fn apply(&mut self, report: &XGamepad) -> Result<(), String>;
+}
+
+enum PlugError {
+    DriverMissing,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Failed(String),
+}
+
+type Connector = Box<dyn FnMut() -> Result<Box<dyn VirtualPad>, PlugError> + Send>;
+
+#[cfg(windows)]
+impl VirtualPad for Xbox360Wired<Client> {
+    fn apply(&mut self, report: &XGamepad) -> Result<(), String> {
+        self.update(report).map_err(|e| format!("{e:?}"))
+    }
+}
+
+#[cfg(windows)]
+fn driver_present() -> bool {
+    Client::connect().is_ok()
+}
+
+#[cfg(windows)]
+fn plug_real_pad() -> Result<Box<dyn VirtualPad>, PlugError> {
+    let client = Client::connect().map_err(|_| PlugError::DriverMissing)?;
+    let mut pad = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
+    pad.plugin()
+        .map_err(|e| PlugError::Failed(format!("falha ao plugar: {e:?}")))?;
+    pad.wait_ready()
+        .map_err(|e| PlugError::Failed(format!("não ficou pronto: {e:?}")))?;
+    Ok(Box::new(pad))
+}
+
+#[cfg(not(windows))]
+fn driver_present() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn plug_real_pad() -> Result<Box<dyn VirtualPad>, PlugError> {
+    Err(PlugError::DriverMissing)
+}
+
 enum GamepadCmd {
     PlugIn,
     Update(GamepadPacket),
+    Neutral,
     Unplug,
 }
 
@@ -55,86 +176,26 @@ pub struct VirtualGamepadController {
 
 impl VirtualGamepadController {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<GamepadCmd>();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
-        let driver_available = Arc::new(AtomicBool::new(false));
-        let plugged_in = Arc::new(AtomicBool::new(false));
+        let present = driver_present();
+        if present {
+            info!("Driver ViGEmBus detectado! Controle 2 Xbox 360 disponível.");
+        } else {
+            warn!("Driver ViGEmBus não encontrado. Rodando em modo telemetria (sem injeção no Windows).");
+        }
+        Self::with_connector(present, Box::new(plug_real_pad))
+    }
 
+    fn with_connector(present: bool, connect: Connector) -> Self {
+        let (tx, rx) = mpsc::channel::<GamepadCmd>();
+        let driver_available = Arc::new(AtomicBool::new(present));
+        let plugged_in = Arc::new(AtomicBool::new(false));
         let driver_flag = Arc::clone(&driver_available);
         let plugged_flag = Arc::clone(&plugged_in);
 
         thread::Builder::new()
             .name("vigem-gamepad".to_string())
-            .spawn(move || {
-                // Sondagem inicial do driver ViGEmBus
-                let initial_ok = Client::connect().is_ok();
-                driver_flag.store(initial_ok, Ordering::SeqCst);
-                let _ = ready_tx.send(initial_ok);
-
-                if initial_ok {
-                    info!("Driver ViGEmBus detectado! Controle 2 Xbox 360 disponível.");
-                } else {
-                    warn!("Driver ViGEmBus não encontrado. Rodando em modo telemetria (sem injeção no Windows).");
-                }
-
-                let mut target: Option<Xbox360Wired<Client>> = None;
-
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        GamepadCmd::PlugIn => {
-                            if target.is_some() {
-                                continue;
-                            }
-                            match Client::connect() {
-                                Ok(client) => {
-                                    driver_flag.store(true, Ordering::SeqCst);
-                                    let mut pad =
-                                        Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
-                                    if let Err(e) = pad.plugin() {
-                                        warn!("Falha ao plugar controle virtual: {e:?}");
-                                        continue;
-                                    }
-                                    if let Err(e) = pad.wait_ready() {
-                                        warn!("Controle virtual não ficou pronto: {e:?}");
-                                        continue;
-                                    }
-                                    info!("Controle 2 virtual (Xbox 360) plugado no Windows!");
-                                    plugged_flag.store(true, Ordering::SeqCst);
-                                    target = Some(pad);
-                                }
-                                Err(_) => {
-                                    driver_flag.store(false, Ordering::SeqCst);
-                                }
-                            }
-                        }
-                        GamepadCmd::Update(pkt) => {
-                            if let Some(pad) = target.as_mut() {
-                                let report = map_packet_to_xgamepad(&pkt);
-                                if let Err(e) = pad.update(&report) {
-                                    warn!("Falha ao atualizar controle virtual: {e:?}");
-                                }
-                            }
-                        }
-                        GamepadCmd::Unplug => {
-                            if let Some(mut pad) = target.take() {
-                                // Zera estado antes de desplugar para não deixar botão preso
-                                let _ = pad.update(&XGamepad::default());
-                                drop(pad);
-                                plugged_flag.store(false, Ordering::SeqCst);
-                                info!("Controle 2 virtual desplugado.");
-                            }
-                        }
-                    }
-                }
-
-                if let Some(mut pad) = target.take() {
-                    let _ = pad.update(&XGamepad::default());
-                }
-                plugged_flag.store(false, Ordering::SeqCst);
-            })
+            .spawn(move || run_pad_thread(rx, connect, &driver_flag, &plugged_flag))
             .expect("Falha ao criar thread de controle virtual");
-
-        let _ = ready_rx.recv();
 
         Self {
             tx,
@@ -160,9 +221,80 @@ impl VirtualGamepadController {
         let _ = self.tx.send(GamepadCmd::Update(packet));
     }
 
+    /// Solta todos os botões sem desplugar o controle.
+    pub fn neutralize(&self) {
+        let _ = self.tx.send(GamepadCmd::Neutral);
+    }
+
     pub fn unplug(&self) {
         let _ = self.tx.send(GamepadCmd::Unplug);
     }
+}
+
+fn run_pad_thread(
+    rx: Receiver<GamepadCmd>,
+    mut connect: Connector,
+    driver_flag: &AtomicBool,
+    plugged_flag: &AtomicBool,
+) {
+    let mut pad: Option<Box<dyn VirtualPad>> = None;
+    // Prazo para soltar os botões; `None` quando o controle já está neutro
+    let mut release_at: Option<Instant> = None;
+
+    let apply = |pad: &mut Option<Box<dyn VirtualPad>>, report: &XGamepad| {
+        if let Some(p) = pad.as_mut() {
+            if let Err(e) = p.apply(report) {
+                warn!("Falha ao atualizar controle virtual: {e}");
+            }
+        }
+    };
+
+    loop {
+        let cmd = match release_at {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        match cmd {
+            Ok(GamepadCmd::PlugIn) => {
+                if pad.is_some() {
+                    continue;
+                }
+                match connect() {
+                    Ok(p) => {
+                        info!("Controle 2 virtual (Xbox 360) plugado no Windows!");
+                        driver_flag.store(true, Ordering::SeqCst);
+                        plugged_flag.store(true, Ordering::SeqCst);
+                        pad = Some(p);
+                    }
+                    Err(PlugError::DriverMissing) => driver_flag.store(false, Ordering::SeqCst),
+                    Err(PlugError::Failed(e)) => warn!("Controle virtual: {e}"),
+                }
+            }
+            Ok(GamepadCmd::Update(pkt)) => {
+                let report = map_packet_to_xgamepad(&pkt);
+                apply(&mut pad, &report);
+                release_at =
+                    (report != XGamepad::default()).then(|| Instant::now() + SILENCE_LIMIT);
+            }
+            Ok(GamepadCmd::Neutral) | Err(RecvTimeoutError::Timeout) => {
+                apply(&mut pad, &XGamepad::default());
+                release_at = None;
+            }
+            Ok(GamepadCmd::Unplug) => {
+                if pad.is_some() {
+                    // Zera estado antes de desplugar para não deixar botão preso
+                    apply(&mut pad, &XGamepad::default());
+                    pad = None;
+                    plugged_flag.store(false, Ordering::SeqCst);
+                    info!("Controle 2 virtual desplugado.");
+                }
+                release_at = None;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    apply(&mut pad, &XGamepad::default());
+    plugged_flag.store(false, Ordering::SeqCst);
 }
 
 pub fn axis_to_i16(v: f32, invert: bool) -> i16 {
@@ -294,5 +426,82 @@ mod tests {
         assert_eq!(axis_to_i16(f32::INFINITY, false), 0);
         assert_eq!(axis_to_i16(2.5, false), 32767);
         assert_eq!(axis_to_i16(-2.5, false), -32768);
+    }
+
+    struct FakePad(Sender<u16>);
+    impl VirtualPad for FakePad {
+        fn apply(&mut self, r: &XGamepad) -> Result<(), String> {
+            self.0.send(r.buttons.raw).map_err(|e| e.to_string())
+        }
+    }
+
+    fn fake_controller() -> (VirtualGamepadController, Receiver<u16>) {
+        let (tx, rx) = mpsc::channel();
+        let ctl = VirtualGamepadController::with_connector(
+            true,
+            Box::new(move || Ok(Box::new(FakePad(tx.clone())))),
+        );
+        ctl.plug_in();
+        (ctl, rx)
+    }
+
+    fn press_a() -> GamepadPacket {
+        GamepadPacket {
+            buttons: BIT_A,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn releases_buttons_when_packets_stop() {
+        let (ctl, rx) = fake_controller();
+        ctl.update(press_a());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(XButtons::A));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(0), "deve soltar sozinho");
+        assert!(rx.recv_timeout(SILENCE_LIMIT * 2).is_err(), "solta uma vez só");
+        assert!(ctl.is_plugged_in(), "o controle continua plugado");
+    }
+
+    #[test]
+    fn heartbeat_keeps_the_button_held() {
+        let (ctl, rx) = fake_controller();
+        for _ in 0..12 {
+            ctl.update(press_a());
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(rx.try_iter().all(|b| b == XButtons::A), "600 ms com pacotes não soltam");
+    }
+
+    #[test]
+    fn unplug_releases_first() {
+        let (ctl, rx) = fake_controller();
+        ctl.update(press_a());
+        ctl.unplug();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(XButtons::A));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(0));
+    }
+
+    #[test]
+    fn old_and_repeated_packets_are_ignored() {
+        let mut g = SequenceGate::default();
+        assert!(g.accept(Some(10)));
+        assert!(!g.accept(Some(10)));
+        assert!(!g.accept(Some(9)));
+        assert!(g.accept(Some(12)));
+        assert!(!g.accept(None));
+        let mut wrap = SequenceGate {
+            last: Some(u32::MAX),
+        };
+        assert!(wrap.accept(Some(0)));
+        let mut legacy = SequenceGate::default();
+        assert!(legacy.accept(None) && legacy.accept(None));
+    }
+
+    #[test]
+    fn parses_numbered_message() {
+        let m: GamepadMessage =
+            serde_json::from_str(r#"{"seq":7,"buttons":1,"lt":255,"rt":0,"lx":0.5,"ly":-1}"#).unwrap();
+        assert_eq!(m.seq, Some(7));
+        assert_eq!((m.packet.buttons, m.packet.lt, m.packet.ly), (1, 255, -1.0));
     }
 }

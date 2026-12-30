@@ -12,6 +12,8 @@ pub struct GameEntry {
     pub id: String,
     pub name: String,
     pub source: String,
+    /// Caminho/URI local do anfitrião: nunca vai para o catálogo público.
+    #[serde(skip_serializing)]
     pub launch_uri: Option<String>,
 }
 
@@ -37,7 +39,7 @@ pub fn discover_games(custom_games_path: &Path, extra_steam_paths: &[String]) ->
     seen_ids.insert(CURRENT_SCREEN_ID.to_string());
 
     let mut steam_games = discover_steam_games(extra_steam_paths);
-    steam_games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    steam_games.sort_by_key(|g| g.name.to_lowercase());
     for game in steam_games {
         if seen_ids.insert(game.id.clone()) {
             games.push(game);
@@ -314,5 +316,17 @@ mod tests {
         assert!(is_ignored_steam_entry("Steamworks Common Redistributables"));
         assert!(is_ignored_steam_entry("Proton 9.0"));
         assert!(!is_ignored_steam_entry("Cuphead"));
+    }
+
+    #[test]
+    fn public_catalog_hides_local_paths() {
+        let game = GameEntry {
+            id: "custom_1".into(),
+            name: "RetroArch".into(),
+            source: "custom".into(),
+            launch_uri: Some(r"C:\Jogos\retroarch.exe".into()),
+        };
+        let json = serde_json::to_string(&game).unwrap();
+        assert!(!json.contains("launch_uri") && !json.contains("retroarch.exe"), "{json}");
     }
 }

@@ -1,0 +1,17 @@
+#!/bin/bash
+# FFmpeg de teste: troca a captura do Windows (ddagrab) por vídeo sintético e simula PC sem NVENC.
+# Se o arquivo $E2E_FAIL_FLAG existir, falha como se a tela estivesse indisponível.
+[ -e "$E2E_FAIL_FLAG" ] && exit 1
+size=${E2E_SCREEN:-1280x720}
+args=()
+for a in "$@"; do
+  case "$a" in
+    h264_nvenc) exit 1 ;;
+    ddagrab=*)
+      tail=${a#*draw_mouse=1}
+      a="testsrc2=size=$size:rate=30${tail#,hwdownload,format=bgra}" ;;
+    -i) args+=(-re) ;;
+  esac
+  args+=("$a")
+done
+exec "$E2E_REAL_FFMPEG" "${args[@]}"

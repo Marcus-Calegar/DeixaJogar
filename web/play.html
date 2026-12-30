@@ -22,34 +22,52 @@
         </div>
       </div>
     </div>
+
+    <!-- Controle Virtual opcional para celular ou teste sem controle USB -->
+    <div id="virtualPad" class="virtual-pad hidden">
+      <div class="vpad-side">
+        <div class="vpad-shoulders">
+          <button class="vpad-btn" data-trigger="lt">LT</button>
+          <button class="vpad-btn" data-bit="16">LB</button>
+        </div>
+        <div class="vpad-main">
+          <div class="vpad-stick" data-stick="l" aria-label="Analógico esquerdo"><div class="vpad-knob"></div></div>
+          <div class="vpad-cluster">
+            <button class="vpad-btn vpad-small" data-bit="256">L3</button>
+            <button class="vpad-btn" data-bit="1024">▲</button>
+            <button class="vpad-btn vpad-small" data-bit="64">BCK</button>
+            <button class="vpad-btn" data-bit="4096">◄</button>
+            <div></div>
+            <button class="vpad-btn" data-bit="8192">►</button>
+            <div></div>
+            <button class="vpad-btn" data-bit="2048">▼</button>
+            <div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="vpad-side vpad-right">
+        <div class="vpad-shoulders">
+          <button class="vpad-btn" data-bit="32">RB</button>
+          <button class="vpad-btn" data-trigger="rt">RT</button>
+        </div>
+        <div class="vpad-main">
+          <div class="vpad-stick" data-stick="r" aria-label="Analógico direito"><div class="vpad-knob"></div></div>
+          <div class="vpad-cluster">
+            <button class="vpad-btn vpad-small" data-bit="128">STR</button>
+            <button class="vpad-btn" data-bit="8" style="color:#facc15;">Y</button>
+            <button class="vpad-btn vpad-small" data-bit="512">R3</button>
+            <button class="vpad-btn" data-bit="4" style="color:#60a5fa;">X</button>
+            <div></div>
+            <button class="vpad-btn" data-bit="2" style="color:#f87171;">B</button>
+            <div></div>
+            <button class="vpad-btn" data-bit="1" style="color:#4ade80;">A</button>
+            <div></div>
+          </div>
+        </div>
+      </div>
+    </div>
   </main>
-
-  <!-- Controle Virtual opcional para celular ou teste sem controle USB -->
-  <div id="virtualPad" class="virtual-pad hidden">
-    <div class="vpad-cluster">
-      <div></div>
-      <button class="vpad-btn" data-bit="1024">▲</button>
-      <div></div>
-      <button class="vpad-btn" data-bit="4096">◄</button>
-      <button class="vpad-btn" data-bit="128" style="font-size:11px;">STR</button>
-      <button class="vpad-btn" data-bit="8192">►</button>
-      <button class="vpad-btn" data-bit="16" style="font-size:11px;">LB</button>
-      <button class="vpad-btn" data-bit="2048">▼</button>
-      <button class="vpad-btn" data-bit="64" style="font-size:11px;">BCK</button>
-    </div>
-
-    <div class="vpad-cluster">
-      <div></div>
-      <button class="vpad-btn" data-bit="8" style="color:#facc15;">Y</button>
-      <div></div>
-      <button class="vpad-btn" data-bit="4" style="color:#60a5fa;">X</button>
-      <div></div>
-      <button class="vpad-btn" data-bit="2" style="color:#f87171;">B</button>
-      <button class="vpad-btn" data-bit="32" style="font-size:11px;">RB</button>
-      <button class="vpad-btn" data-bit="1" style="color:#4ade80;">A</button>
-      <div></div>
-    </div>
-  </div>
 
   <footer class="player-bar">
     <div class="player-stats">
@@ -61,7 +79,7 @@
     <div class="player-controls">
       <button id="toggleVPadBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Controle na Tela</button>
       <button id="fullscreenBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Tela Cheia</button>
-      <a href="/" class="btn btn-danger" style="padding:8px 12px; font-size:13px;">Sair</a>
+      <a id="leaveBtn" href="/" class="btn btn-danger" style="padding:8px 12px; font-size:13px;">Sair</a>
     </div>
   </footer>
 

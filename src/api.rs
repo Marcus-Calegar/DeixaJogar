@@ -1,20 +1,25 @@
 use crate::games::{launch_game, GameEntry};
 use crate::rtc::handle_signal_ws;
+use crate::requests::{JoinRequest, RequestStatus};
+use crate::security;
 use crate::state::{
-    extract_tailscale_name, is_local_host, now_ms, ActiveSession, ActiveSessionInfo, AppState,
-    HostEvent, JoinRequest, LobbyEvent,
+    extract_tailscale_name, is_local_host, now_ms, ActiveSessionInfo, AppState, HostEvent,
+    LobbyEvent,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::fs;
+use tokio::sync::broadcast::error::RecvError;
 use tower_http::services::ServeDir;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -39,6 +44,20 @@ struct CreateRequestPayload {
 #[derive(Debug, Serialize)]
 struct CreateRequestResponse {
     request: JoinRequest,
+    /// Entregue só nesta resposta; identifica o dono do pedido.
+    secret: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestSecretPayload {
+    secret: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RequestStatusResponse {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +84,6 @@ fn default_true() -> bool {
 #[derive(Debug, Serialize)]
 struct ApproveResponse {
     session: ActiveSessionInfo,
-    play_url: String,
     launch_error: Option<String>,
 }
 
@@ -75,9 +93,21 @@ struct RejectPayload {
     reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SignalQuery {
-    session: String,
+const SESSION_COOKIE: &str = "deixajogar_session";
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value)
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -90,6 +120,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/me", get(api_me))
         .route("/api/games", get(api_games))
         .route("/api/requests", post(api_create_request))
+        .route("/api/requests/{id}/status", post(api_request_status))
+        .route("/api/requests/{id}/cancel", post(api_cancel_request))
+        .route("/api/session", get(api_session))
         // API exclusiva do anfitrião (somente 127.0.0.1 sem headers de proxy)
         .route("/api/host/state", get(api_host_state))
         .route(
@@ -107,6 +140,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws/signal", get(ws_signal))
         // Interface web estática
         .fallback_service(ServeDir::new("web"))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security::guard,
+        ))
         .with_state(state)
 }
 
@@ -125,9 +162,9 @@ async fn serve_host_html(
     if !is_local_host(&headers, addr) {
         return forbidden_host_only();
     }
-    match fs::read_to_string("web/host.html").await {
+    match fs::read_to_string("web-host/host.html").await {
         Ok(html) => Html(html).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "web/host.html não encontrado").into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "web-host/host.html não encontrado").into_response(),
     }
 }
 
@@ -138,13 +175,13 @@ async fn serve_host_js(
     if !is_local_host(&headers, addr) {
         return forbidden_host_only();
     }
-    match fs::read_to_string("web/host.js").await {
+    match fs::read_to_string("web-host/host.js").await {
         Ok(js) => (
             [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
             js,
         )
             .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "web/host.js não encontrado").into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "web-host/host.js não encontrado").into_response(),
     }
 }
 
@@ -153,7 +190,7 @@ async fn api_me(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Json<MeResponse> {
-    let ts_name = extract_tailscale_name(&headers);
+    let ts_name = extract_tailscale_name(&headers, addr);
     let tailscale_user = ts_name.is_some();
     let is_host = is_local_host(&headers, addr);
     let active = state.active_session.read().await;
@@ -182,9 +219,10 @@ async fn api_games(State(state): State<Arc<AppState>>) -> Json<Vec<GameEntry>> {
 async fn api_create_request(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<CreateRequestPayload>,
 ) -> Response {
-    let fallback_name = extract_tailscale_name(&headers).unwrap_or_default();
+    let fallback_name = extract_tailscale_name(&headers, addr).unwrap_or_default();
     let guest_name = if payload.guest_name.trim().is_empty() {
         fallback_name
     } else {
@@ -209,8 +247,10 @@ async fn api_create_request(
             .into_response();
     };
 
+    let secret = Uuid::new_v4().to_string();
     let req = JoinRequest {
         id: Uuid::new_v4().to_string(),
+        secret: secret.clone(),
         guest_name,
         game_id: game.id.clone(),
         game_name: game.name.clone(),
@@ -222,9 +262,11 @@ async fn api_create_request(
         req.guest_name, req.game_name
     );
 
-    {
-        let mut pending = state.pending_requests.write().await;
-        pending.push(req.clone());
+    if !state.requests.write().await.add(req.clone()) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Há pedidos demais aguardando o anfitrião. Tente novamente em alguns minutos.",
+        );
     }
 
     let _ = state.host_tx.send(HostEvent::RequestAdded {
@@ -232,7 +274,77 @@ async fn api_create_request(
     });
     state.emit_state_snapshot().await;
 
-    (StatusCode::CREATED, Json(CreateRequestResponse { request: req })).into_response()
+    let body = CreateRequestResponse { request: req, secret };
+    (StatusCode::CREATED, Json(body)).into_response()
+}
+
+/// Resultado de um pedido, visível apenas para quem tem o segredo. Se aprovado, entrega a
+/// autorização em cookie HttpOnly: ela não aparece em URL, log, JSON nem no canal do lobby.
+async fn api_request_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<RequestSecretPayload>,
+) -> Response {
+    let Some(status) = state.requests.read().await.status(&id, &payload.secret) else {
+        return json_error(StatusCode::NOT_FOUND, "Pedido não encontrado.");
+    };
+
+    let (status, reason, token) = match status {
+        RequestStatus::Pending => ("pending", None, None),
+        RequestStatus::Rejected { reason } => ("rejected", Some(reason), None),
+        RequestStatus::Expired => ("expired", None, None),
+        RequestStatus::Cancelled => ("cancelled", None, None),
+        RequestStatus::Approved { session_id } => {
+            match state.session_info().await.filter(|s| s.id == session_id) {
+                Some(s) => ("approved", None, Some(s.token)),
+                None => ("ended", None, None),
+            }
+        }
+    };
+
+    let mut res = Json(RequestStatusResponse { status, reason }).into_response();
+    if let Some(token) = token {
+        let https = headers
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+        let secure = if https { "; Secure" } else { "" };
+        let cookie = format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}");
+        if let Ok(value) = cookie.parse() {
+            res.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    res
+}
+
+async fn api_cancel_request(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(payload): Json<RequestSecretPayload>,
+) -> Response {
+    let cancelled = state
+        .requests
+        .write()
+        .await
+        .cancel(&id, &payload.secret, now_ms());
+    if !cancelled {
+        return json_error(StatusCode::NOT_FOUND, "Pedido não encontrado.");
+    }
+    state.emit_state_snapshot().await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// Permite ao player distinguir "sessão acabou" de "rede caiu".
+async fn api_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let active = has_active_session(&state, session_cookie(&headers)).await;
+    Json(serde_json::json!({ "active": active })).into_response()
+}
+
+async fn has_active_session(state: &AppState, token: Option<&str>) -> bool {
+    match (state.session_info().await, token) {
+        (Some(session), Some(token)) => session.token == token,
+        _ => false,
+    }
 }
 
 async fn api_host_state(
@@ -244,8 +356,8 @@ async fn api_host_state(
         return forbidden_host_only();
     }
 
-    let pending_requests = state.pending_requests.read().await.clone();
-    let active_session = state.active_session.read().await.as_ref().map(|s| s.info.clone());
+    let pending_requests = state.requests.read().await.pending().to_vec();
+    let active_session = state.session_info().await;
 
     Json(HostStateResponse {
         pending_requests,
@@ -272,17 +384,10 @@ async fn api_host_approve_request(
 
     let should_launch = body.map(|b| b.launch_game).unwrap_or(true);
 
-    let removed_req = {
-        let mut pending = state.pending_requests.write().await;
-        let Some(pos) = pending.iter().position(|r| r.id == id) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Solicitação não encontrada." })),
-            )
-                .into_response();
-        };
-        pending.remove(pos)
+    let Some(removed_req) = state.requests.write().await.take(&id, now_ms()) else {
+        return json_error(StatusCode::NOT_FOUND, "Solicitação não encontrada.");
     };
+
 
     // Encerra sessão anterior, se existir
     state
@@ -301,46 +406,31 @@ async fn api_host_approve_request(
         }
     }
 
-    // Tenta plugar o Controle 2 virtual (no-op seguro se ViGEmBus ainda não estiver instalado)
-    state.gamepad.plug_in();
-
-    let token = Uuid::new_v4().to_string();
     let info = ActiveSessionInfo {
         id: Uuid::new_v4().to_string(),
-        token: token.clone(),
+        token: Uuid::new_v4().to_string(),
         guest_name: removed_req.guest_name.clone(),
         game_id: removed_req.game_id.clone(),
         game_name: removed_req.game_name.clone(),
         started_at_ms: now_ms(),
         connected: false,
     };
+    state.start_session(info.clone()).await;
+    info!("Solicitação aprovada: '{}' -> '{}'", info.guest_name, info.game_name);
 
-    {
-        let mut active = state.active_session.write().await;
-        *active = Some(ActiveSession {
-            info: info.clone(),
-            peer_connection: None,
-            rtc_connected: false,
-        });
-    }
-
-    let play_url = format!("/play.html?session={}", token);
-    info!(
-        "Solicitação aprovada: '{}' -> '{}' ({})",
-        info.guest_name, info.game_name, play_url
+    state.requests.write().await.resolve(
+        &removed_req.id,
+        RequestStatus::Approved {
+            session_id: info.id.clone(),
+        },
     );
-
-    let _ = state.lobby_tx.send(LobbyEvent::RequestApproved {
+    let _ = state.lobby_tx.send(LobbyEvent::RequestUpdated {
         request_id: removed_req.id,
-        session_token: token,
-        game_name: info.game_name.clone(),
-        play_url: play_url.clone(),
     });
     state.emit_state_snapshot().await;
 
     Json(ApproveResponse {
         session: info,
-        play_url,
         launch_error,
     })
     .into_response()
@@ -357,17 +447,10 @@ async fn api_host_reject_request(
         return forbidden_host_only();
     }
 
-    let removed_req = {
-        let mut pending = state.pending_requests.write().await;
-        let Some(pos) = pending.iter().position(|r| r.id == id) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Solicitação não encontrada." })),
-            )
-                .into_response();
-        };
-        pending.remove(pos)
+    let Some(removed_req) = state.requests.write().await.take(&id, now_ms()) else {
+        return json_error(StatusCode::NOT_FOUND, "Solicitação não encontrada.");
     };
+
 
     let reason = body
         .and_then(|Json(b)| b.reason)
@@ -375,9 +458,13 @@ async fn api_host_reject_request(
 
     info!("Solicitação recusada: '{}'", removed_req.guest_name);
 
-    let _ = state.lobby_tx.send(LobbyEvent::RequestRejected {
+    state
+        .requests
+        .write()
+        .await
+        .resolve(&removed_req.id, RequestStatus::Rejected { reason });
+    let _ = state.lobby_tx.send(LobbyEvent::RequestUpdated {
         request_id: removed_req.id,
-        reason,
     });
     state.emit_state_snapshot().await;
 
@@ -405,43 +492,8 @@ async fn ws_lobby(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> R
 }
 
 async fn handle_lobby_ws(socket: WebSocket, state: Arc<AppState>) {
-    let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.lobby_tx.subscribe();
-
-    // Envia status inicial imediatamente
-    {
-        let active = state.active_session.read().await;
-        let initial = LobbyEvent::StatusChanged {
-            status: if active.is_some() {
-                "busy".to_string()
-            } else {
-                "available".to_string()
-            },
-            active_game: active.as_ref().map(|s| s.info.game_name.clone()),
-            vigem_ready: state.gamepad.is_driver_available(),
-        };
-        if let Ok(json) = serde_json::to_string(&initial) {
-            let _ = sender.send(Message::Text(json.into())).await;
-        }
-    }
-
-    let send_task = tokio::spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&event) {
-                if sender.send(Message::Text(json.into())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    while let Some(Ok(msg)) = receiver.next().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
-        }
-    }
-
-    send_task.abort();
+    let rx = state.lobby_tx.subscribe();
+    forward_events(socket, rx, || state.lobby_snapshot()).await;
 }
 
 async fn ws_host(
@@ -457,63 +509,64 @@ async fn ws_host(
 }
 
 async fn handle_host_ws(socket: WebSocket, state: Arc<AppState>) {
+    let rx: tokio::sync::broadcast::Receiver<HostEvent> = state.host_tx.subscribe();
+    forward_events(socket, rx, || state.host_snapshot()).await;
+}
+
+/// Envia um retrato inicial e repassa os eventos. Se o navegador ficar para trás e perder
+/// eventos, manda um retrato novo em vez de silenciar o painel.
+async fn forward_events<T, F, Fut>(
+    socket: WebSocket,
+    mut rx: tokio::sync::broadcast::Receiver<T>,
+    snapshot: F,
+) where
+    T: Serialize + Clone,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.host_tx.subscribe();
-
-    // Envia snapshot inicial
-    {
-        let pending = state.pending_requests.read().await.clone();
-        let active = state.active_session.read().await.as_ref().map(|s| s.info.clone());
-        let initial = HostEvent::StateChanged {
-            pending_requests: pending,
-            active_session: active,
-            vigem_ready: state.gamepad.is_driver_available(),
-        };
-        if let Ok(json) = serde_json::to_string(&initial) {
-            let _ = sender.send(Message::Text(json.into())).await;
-        }
-    }
-
-    let send_task = tokio::spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&event) {
-                if sender.send(Message::Text(json.into())).await.is_err() {
-                    break;
-                }
+    let mut event = snapshot().await;
+    loop {
+        if let Ok(json) = serde_json::to_string(&event) {
+            if sender.send(Message::Text(json.into())).await.is_err() {
+                return;
             }
         }
-    });
+        event = tokio::select! {
+            received = rx.recv() => match received {
+                Ok(e) => e,
+                Err(RecvError::Lagged(_)) => snapshot().await,
+                Err(RecvError::Closed) => return,
+            },
+            _ = wait_close(&mut receiver) => return,
+        };
+    }
+}
 
+async fn wait_close(receiver: &mut SplitStream<WebSocket>) {
     while let Some(Ok(msg)) = receiver.next().await {
         if matches!(msg, Message::Close(_)) {
             break;
         }
     }
-
-    send_task.abort();
 }
 
 async fn ws_signal(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(query): Query<SignalQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let token_valid = {
-        let active = state.active_session.read().await;
-        active
-            .as_ref()
-            .map(|s| s.info.token == query.session)
-            .unwrap_or(false)
-    };
-
-    if !token_valid {
+    let token = session_cookie(&headers).map(str::to_string);
+    if !has_active_session(&state, token.as_deref()).await {
         return (
             StatusCode::UNAUTHORIZED,
-            "Token de sessão inválido ou expirado.",
+            "Autorização de jogo ausente ou expirada.",
         )
             .into_response();
     }
-
-    let token = query.session;
-    ws.on_upgrade(move |socket| handle_signal_ws(socket, state, token))
+    ws.on_upgrade(move |socket| handle_signal_ws(socket, state, token.unwrap_or_default()))
 }
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

@@ -1,7 +1,7 @@
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::process::{Child, Command};
@@ -20,11 +20,73 @@ pub struct VideoPipeline {
     encoder_name: String,
 }
 
-pub fn build_ffmpeg_args(port: u16, use_nvenc: bool, fps: u32, bitrate: &str) -> Vec<String> {
+/// Mantém numeração e relógio RTP contínuos entre execuções do FFmpeg.
+///
+/// Cada processo começa em uma sequência aleatória baixa. Sem isto o navegador trata os pacotes
+/// novos como antigos e congela a imagem até a numeração alcançar o ponto anterior.
+#[derive(Debug, Default)]
+pub struct RtpContinuity {
+    source: Option<u32>,
+    seq_offset: u16,
+    ts_offset: u32,
+    last_seq: u16,
+    last_ts: u32,
+    last_at: Option<Instant>,
+}
+
+impl RtpContinuity {
+    pub fn rewrite(&mut self, packet: &mut [u8], now: Instant) {
+        // Pacotes RTCP do FFmpeg vão para a porta seguinte; aqui só chega RTP
+        if packet.len() < 12 {
+            return;
+        }
+        let seq = u16::from_be_bytes([packet[2], packet[3]]);
+        let ts = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+
+        if self.source.is_some_and(|s| s != ssrc) {
+            let gap = self
+                .last_at
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            let ticks = (gap.as_millis() as u64 * 90).max(1) as u32;
+            self.seq_offset = self.last_seq.wrapping_add(1).wrapping_sub(seq);
+            self.ts_offset = self.last_ts.wrapping_add(ticks).wrapping_sub(ts);
+        }
+        self.source = Some(ssrc);
+        self.last_seq = seq.wrapping_add(self.seq_offset);
+        self.last_ts = ts.wrapping_add(self.ts_offset);
+        self.last_at = Some(now);
+        packet[2..4].copy_from_slice(&self.last_seq.to_be_bytes());
+        packet[4..8].copy_from_slice(&self.last_ts.to_be_bytes());
+    }
+}
+
+/// Parâmetros da captura, fixos durante uma execução do servidor.
+#[derive(Debug, Clone)]
+pub struct CaptureSettings {
+    pub program: String,
+    pub fps: u32,
+    pub bitrate: String,
+    /// `0` = resolução nativa.
+    pub max_height: u32,
+}
+
+/// `max_height`: limite de altura. No NVENC só passe quando a tela for maior, pois reduzir exige
+/// trazer o quadro da GPU para a CPU.
+pub fn build_ffmpeg_args(
+    port: u16,
+    use_nvenc: bool,
+    fps: u32,
+    bitrate: &str,
+    max_height: Option<u32>,
+) -> Vec<String> {
     let dest = format!("rtp://127.0.0.1:{port}?pkt_size=1200");
     let gop = (fps / 2).max(15).to_string();
     if use_nvenc {
-        let input = format!("ddagrab=framerate={fps}:draw_mouse=1");
+        let mut input = format!("ddagrab=framerate={fps}:draw_mouse=1");
+        if let Some(h) = max_height {
+            input += &format!(",hwdownload,format=bgra,scale=-2:{h},format=nv12");
+        }
         [
             "-hide_banner",
             "-loglevel",
@@ -65,7 +127,10 @@ pub fn build_ffmpeg_args(port: u16, use_nvenc: bool, fps: u32, bitrate: &str) ->
         .map(String::from)
         .collect()
     } else {
-        let input = format!("ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra");
+        let mut input = format!("ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra");
+        if let Some(h) = max_height {
+            input += &format!(",scale=-2:'min({h},trunc(ih/2)*2)'");
+        }
         [
             "-hide_banner",
             "-loglevel",
@@ -101,7 +166,7 @@ pub fn build_ffmpeg_args(port: u16, use_nvenc: bool, fps: u32, bitrate: &str) ->
 }
 
 impl VideoPipeline {
-    pub async fn start(fps: u32, bitrate: String) -> Result<Self, String> {
+    pub async fn start(cfg: CaptureSettings) -> Result<Self, String> {
         let socket = UdpSocket::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Falha ao abrir socket UDP local: {e}"))?;
@@ -110,11 +175,11 @@ impl VideoPipeline {
             .map_err(|e| format!("Falha ao ler porta UDP: {e}"))?
             .port();
 
-        let (initial_child, encoder_name) = match spawn_and_probe_ffmpeg(port, true, fps, &bitrate).await {
+        let (initial_child, encoder_name) = match spawn_and_probe_ffmpeg(port, true, &cfg).await {
             Ok(c) => (c, "h264_nvenc".to_string()),
             Err(nvenc_err) => {
                 warn!("NVENC falhou ({nvenc_err}), tentando fallback libx264...");
-                let c = spawn_and_probe_ffmpeg(port, false, fps, &bitrate)
+                let c = spawn_and_probe_ffmpeg(port, false, &cfg)
                     .await
                     .map_err(|cpu_err| {
                         format!("Falha ao iniciar FFmpeg (NVENC: {nvenc_err}; libx264: {cpu_err})")
@@ -135,6 +200,7 @@ impl VideoPipeline {
             let mut buf = vec![0u8; 2048];
             let mut logged_rx = false;
             let mut logged_tx = false;
+            let mut continuity = RtpContinuity::default();
             loop {
                 match socket.recv(&mut buf).await {
                     Ok(n) if n > 0 => {
@@ -142,6 +208,7 @@ impl VideoPipeline {
                             info!("Primeiro pacote RTP recebido do FFmpeg ({n} bytes)");
                             logged_rx = true;
                         }
+                        continuity.rewrite(&mut buf[..n], Instant::now());
                         let list = tracks_forward.read().await;
                         if list.is_empty() {
                             continue;
@@ -178,69 +245,53 @@ impl VideoPipeline {
         // Monitora quedas do ddagrab (ex.: troca para tela cheia ao abrir Balatro) e reinicia
         let child_mon = Arc::clone(&child);
         let stop_mon = Arc::clone(&stopping);
-        let tracks_mon = Arc::clone(&tracks);
         let prefer_nvenc = encoder_name == "h264_nvenc";
         let monitor_task = tokio::spawn(async move {
             let mut backoff_ms = 500u64;
             loop {
                 tokio::time::sleep(Duration::from_millis(400)).await;
+                let running = {
+                    let mut guard = child_mon.lock().await;
+                    match guard.as_mut().map(|proc| proc.try_wait()) {
+                        Some(Ok(None)) => true,
+                        Some(Ok(Some(status))) => {
+                            warn!("FFmpeg encerrou inesperadamente ({status}), ex.: troca de tela cheia");
+                            *guard = None;
+                            false
+                        }
+                        Some(Err(e)) => {
+                            warn!("Erro ao consultar processo FFmpeg: {e}");
+                            *guard = None;
+                            false
+                        }
+                        // Tentativa anterior falhou: continua tentando até voltar ou ser parado
+                        None => false,
+                    }
+                };
+                if running {
+                    backoff_ms = 500;
+                    continue;
+                }
+
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 if stop_mon.load(Ordering::SeqCst) {
                     break;
                 }
-                let exited = {
-                    let mut guard = child_mon.lock().await;
-                    if let Some(proc) = guard.as_mut() {
-                        match proc.try_wait() {
-                            Ok(Some(status)) => {
-                                *guard = None;
-                                Some(status)
-                            }
-                            Ok(None) => {
-                                backoff_ms = 500;
-                                None
-                            }
-                            Err(e) => {
-                                warn!("Erro ao consultar processo FFmpeg: {e}");
-                                *guard = None;
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(status) = exited {
-                    if stop_mon.load(Ordering::SeqCst) || tracks_mon.read().await.is_empty() {
-                        break;
-                    }
-                    warn!(
-                        "FFmpeg encerrou inesperadamente ({status}); reiniciando captura em {backoff_ms}ms (ex.: troca de tela cheia)..."
-                    );
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    if stop_mon.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let restarted = match spawn_and_probe_ffmpeg(port, prefer_nvenc, fps, &bitrate).await {
-                        Ok(c) => Some((c, if prefer_nvenc { "h264_nvenc" } else { "libx264" })),
-                        Err(err) if prefer_nvenc => {
-                            warn!("Reinicio NVENC falhou ({err}), tentando libx264...");
-                            spawn_and_probe_ffmpeg(port, false, fps, &bitrate)
-                                .await
-                                .ok()
-                                .map(|c| (c, "libx264"))
-                        }
-                        Err(err) => {
-                            warn!("Reinicio FFmpeg falhou: {err}");
-                            None
-                        }
-                    };
-                    if let Some((new_child, name)) = restarted {
-                        info!("Captura FFmpeg reiniciada ({name}) -> UDP 127.0.0.1:{port}");
+                let mut restarted = Err("NVENC não estava em uso".to_string());
+                if prefer_nvenc {
+                    restarted = spawn_and_probe_ffmpeg(port, true, &cfg).await;
+                }
+                if restarted.is_err() {
+                    restarted = spawn_and_probe_ffmpeg(port, false, &cfg).await;
+                }
+                match restarted {
+                    Ok(new_child) => {
+                        info!("Captura FFmpeg reiniciada -> UDP 127.0.0.1:{port}");
                         *child_mon.lock().await = Some(new_child);
-                        backoff_ms = 500;
-                    } else {
-                        backoff_ms = (backoff_ms * 2).min(2000);
+                    }
+                    Err(err) => {
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                        warn!("Reinício do FFmpeg falhou ({err}); nova tentativa em {backoff_ms}ms");
                     }
                 }
             }
@@ -290,14 +341,44 @@ impl VideoPipeline {
     }
 }
 
+/// Lê a altura da tela capturando um quadro. Sem resposta, a captura segue na resolução nativa.
+async fn screen_height(cfg: &CaptureSettings) -> Option<u32> {
+    let input = format!("ddagrab=framerate={}:draw_mouse=1", cfg.fps);
+    let output = Command::new(&cfg.program)
+        .args(["-hide_banner", "-f", "lavfi", "-i", &input])
+        .args(["-frames:v", "1", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_millis(1500), output)
+        .await
+        .ok()?
+        .ok()?;
+    parse_video_height(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// Extrai a altura de uma linha como `Stream #0:0: Video: wrapped_avframe, d3d11, 3840x2160 [SAR 1:1]`.
+pub fn parse_video_height(stderr: &str) -> Option<u32> {
+    let (_, info) = stderr.lines().find_map(|l| l.split_once("Video:"))?;
+    info.split([' ', ',']).find_map(|word| {
+        let (w, h) = word.split_once('x')?;
+        w.parse::<u32>().ok().filter(|w| *w > 0)?;
+        h.parse::<u32>().ok().filter(|h| *h > 0)
+    })
+}
+
 async fn spawn_and_probe_ffmpeg(
     port: u16,
     use_nvenc: bool,
-    fps: u32,
-    bitrate: &str,
+    cfg: &CaptureSettings,
 ) -> Result<Child, String> {
-    let args = build_ffmpeg_args(port, use_nvenc, fps, bitrate);
-    let mut cmd = Command::new("ffmpeg");
+    let limit = match cfg.max_height {
+        0 => None,
+        max if use_nvenc => screen_height(cfg).await.filter(|h| *h > max).map(|_| max),
+        max => Some(max),
+    };
+    let args = build_ffmpeg_args(port, use_nvenc, cfg.fps, &cfg.bitrate, limit);
+    let mut cmd = Command::new(&cfg.program);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -334,7 +415,7 @@ mod tests {
 
     #[test]
     fn test_ffmpeg_nvenc_args_use_low_latency_and_fast_keyframes() {
-        let args = build_ffmpeg_args(5004, true, 60, "6000k");
+        let args = build_ffmpeg_args(5004, true, 60, "6000k", None);
         assert!(args.iter().any(|a| a.contains("ddagrab=framerate=60")));
         assert!(args.contains(&"h264_nvenc".to_string()));
         assert!(args.contains(&"baseline".to_string()));
@@ -347,7 +428,7 @@ mod tests {
 
     #[test]
     fn test_ffmpeg_x264_fallback_args() {
-        let args = build_ffmpeg_args(5005, false, 30, "4000k");
+        let args = build_ffmpeg_args(5005, false, 30, "4000k", None);
         assert!(args.iter().any(|a| a.contains("ddagrab=framerate=30")));
         assert!(args.contains(&"libx264".to_string()));
         assert!(args.contains(&"yuv420p".to_string()));
@@ -355,5 +436,99 @@ mod tests {
         let g_idx = args.iter().position(|a| a == "-g").expect("deve ter -g");
         assert_eq!(args.get(g_idx + 1).map(String::as_str), Some("15"));
         assert!(args.contains(&"rtp://127.0.0.1:5005?pkt_size=1200".to_string()));
+    }
+
+    #[test]
+    fn limits_height_without_upscaling() {
+        let nv = build_ffmpeg_args(1, true, 60, "6000k", Some(1080)).join(" ");
+        assert!(nv.contains("hwdownload,format=bgra,scale=-2:1080,format=nv12"), "{nv}");
+        let cpu = build_ffmpeg_args(1, false, 60, "6000k", Some(1080)).join(" ");
+        assert!(cpu.contains("scale=-2:'min(1080,trunc(ih/2)*2)'"), "{cpu}");
+        let native = build_ffmpeg_args(1, true, 60, "6000k", None).join(" ");
+        assert!(!native.contains("hwdownload"), "1080p ou menos fica na GPU: {native}");
+    }
+
+    #[test]
+    fn parses_screen_height_from_ffmpeg_output() {
+        let log = "Input #0, lavfi\n  Stream #0:0: Video: wrapped_avframe, d3d11(tv, bt709), 3840x2160 [SAR 1:1 DAR 16:9], 60 fps";
+        assert_eq!(parse_video_height(log), Some(2160));
+        assert_eq!(parse_video_height("Error opening input"), None);
+    }
+
+    fn rtp(seq: u16, ts: u32, ssrc: u32) -> Vec<u8> {
+        let mut p = vec![0x80, 96];
+        p.extend(seq.to_be_bytes());
+        p.extend(ts.to_be_bytes());
+        p.extend(ssrc.to_be_bytes());
+        p.push(0xAB);
+        p
+    }
+
+    #[test]
+    fn rtp_stays_continuous_across_ffmpeg_restarts() {
+        let read = |p: &[u8]| {
+            (
+                u16::from_be_bytes([p[2], p[3]]),
+                u32::from_be_bytes([p[4], p[5], p[6], p[7]]),
+            )
+        };
+        let mut c = RtpContinuity::default();
+        let t0 = Instant::now();
+        let mut first = rtp(65535, 1_000_000, 1);
+        c.rewrite(&mut first, t0);
+        assert_eq!(read(&first), (65535, 1_000_000), "sem reinício nada muda");
+
+        // Novo processo 2 s depois, com numeração menor
+        let mut second = rtp(314, 500, 2);
+        c.rewrite(&mut second, t0 + Duration::from_secs(2));
+        assert_eq!(read(&second), (0, 1_180_000));
+        // Perda dentro do mesmo processo continua visível para o NACK
+        let mut third = rtp(317, 3500, 2);
+        c.rewrite(&mut third, t0 + Duration::from_secs(2));
+        assert_eq!(read(&third), (3, 1_183_000));
+        assert_eq!(third[12], 0xAB);
+
+        let mut short = [1u8, 2, 3];
+        c.rewrite(&mut short, t0);
+        assert_eq!(short, [1, 2, 3]);
+    }
+
+    /// Primeira execução cai, as duas seguintes falham e a quarta funciona.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_keeps_retrying_until_it_returns() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("deixajogar-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("ffmpeg");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$*\" in *h264_nvenc*) exit 1;; esac\n\
+             echo x >> \"$0.runs\"\nn=$(wc -l < \"$0.runs\")\n\
+             [ $n -eq 1 ] && exec sleep 1\n[ $n -le 3 ] && exit 1\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pipeline = VideoPipeline::start(CaptureSettings {
+            program: script.to_string_lossy().into_owned(),
+            fps: 30,
+            bitrate: "1000k".into(),
+            max_height: 0,
+        })
+        .await
+        .expect("primeira execução");
+
+        let runs = || std::fs::read_to_string(dir.join("ffmpeg.runs")).unwrap().lines().count();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !(runs() == 4 && pipeline.child.lock().await.is_some()) {
+            assert!(Instant::now() < deadline, "parou de tentar após {} execuções", runs());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        pipeline.stop().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(runs(), 4, "nada pode reiniciar depois do encerramento");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

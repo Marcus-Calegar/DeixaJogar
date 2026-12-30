@@ -53,13 +53,16 @@ Principais variáveis:
 | Variável | Padrão | Descrição |
 | :--- | :--- | :--- |
 | `DEIXAJOGAR_PORT` | `7878` | Porta HTTP local do servidor |
-| `DEIXAJOGAR_BIND` | `0.0.0.0` | Interface de bind |
+| `DEIXAJOGAR_BIND` | `127.0.0.1` | Interface de bind (`0.0.0.0` abre para toda a rede local, sem HTTPS) |
+| `DEIXAJOGAR_ALLOWED_HOSTS` | *(vazio)* | Nomes extras aceitos no endereço, separados por `;` |
 | `DEIXAJOGAR_TAILSCALE_URL` | `https://seu-pc.sua-tailnet.ts.net:8443` | Link HTTPS exibido no Painel do Anfitrião |
 | `DEIXAJOGAR_TAILSCALE_HTTPS_PORT` | `8443` | Porta usada no comando sugerido do `tailscale serve` |
 | `DEIXAJOGAR_GAMES_FILE` | `games.json` | Arquivo JSON opcional com emuladores/jogos extras |
 | `DEIXAJOGAR_STEAM_PATHS` | *(vazio)* | Bibliotecas Steam adicionais separadas por `;` |
 | `DEIXAJOGAR_VIDEO_FPS` | `60` | FPS da captura FFmpeg (`15` a `120`) |
 | `DEIXAJOGAR_VIDEO_BITRATE` | `6000k` | Bitrate alvo do encoder |
+| `DEIXAJOGAR_VIDEO_MAX_HEIGHT` | `1080` | Altura máxima do vídeo (`0` = resolução nativa) |
+| `DEIXAJOGAR_RECONNECT_SECS` | `30` | Prazo para o convidado voltar após uma queda |
 | `RUST_LOG` | `info,webrtc=warn,...` | Filtro de logs do `tracing` |
 
 ---
@@ -117,11 +120,20 @@ Crie `games.json` na raiz do projeto (ignorado pelo Git) para adicionar emulador
 cargo test
 ```
 
+Os testes ponta a ponta usam o servidor real, Chromium e vídeo sintético. Rodam em Linux (ou WSL) com `ffmpeg` e Node.js:
+
+```bash
+cargo build && cd tests/e2e && npm install && npx playwright install chromium && npm test
+```
+
 ---
 
 ## Segurança e privacidade
 
 - Rotas administrativas (`/host`, `/host.html`, `/host.js`, `/api/host/*`, `/ws/host`) aceitam **somente** conexões diretas em `127.0.0.1` / `::1` **sem** cabeçalhos de proxy (`Tailscale-User-Login`, `Tailscale-User-Name`, `X-Forwarded-For`, `Forwarded`). Qualquer acesso vindo pelo Tailscale recebe `403 Forbidden`.
+- O servidor recusa comandos e WebSockets vindos de outros sites (`Origin`) e endereços desconhecidos (`Host`).
+- A autorização de jogo vai só para o navegador aprovado, em cookie `HttpOnly`. Não aparece em URL, log ou no canal do lobby.
+- Se os pacotes do controle param por 300 ms, todos os botões são soltos.
 - O convidado **não** controla mouse nem teclado do Windows — apenas o Controle 2 virtual.
 - Botão **Encerrar Sessão (Kill Switch)** no painel fecha imediatamente a conexão WebRTC, encerra o FFmpeg e desplugga o controle virtual.
 

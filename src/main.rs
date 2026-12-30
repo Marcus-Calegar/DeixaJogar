@@ -3,7 +3,9 @@ mod capture;
 mod config;
 mod gamepad;
 mod games;
+mod requests;
 mod rtc;
+mod security;
 mod state;
 
 use crate::api::build_router;
@@ -39,10 +41,11 @@ async fn main() {
     let bind_ip: IpAddr = cfg
         .bind_addr
         .parse()
-        .unwrap_or_else(|_| IpAddr::from([0, 0, 0, 0]));
+        .expect("bind_addr já validado em AppConfig");
 
     let state = Arc::new(AppState::new(catalog, gamepad, cfg));
-    let app = build_router(state);
+    state.spawn_request_expiry();
+    let app = build_router(Arc::clone(&state));
 
     let addr = SocketAddr::from((bind_ip, port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -61,13 +64,19 @@ async fn main() {
     println!("============================================================");
     println!();
 
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("Erro no servidor HTTP");
+    );
+    // Não espera os WebSockets fecharem: com o painel aberto, isso nunca terminaria
+    tokio::select! {
+        result = async { server.await } => result.expect("Erro no servidor HTTP"),
+        _ = shutdown_signal() => {
+            state.stop_active_session("O anfitrião fechou o DeixaJogar.").await;
+            // Tempo para o aviso chegar ao convidado
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
 }
 
 async fn shutdown_signal() {

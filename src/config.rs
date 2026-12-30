@@ -1,14 +1,17 @@
+use crate::security::host_name;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_PORT: u16 = 7878;
-pub const DEFAULT_BIND: &str = "0.0.0.0";
+pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_TAILSCALE_URL: &str = "https://seu-pc.sua-tailnet.ts.net:8443";
 pub const DEFAULT_TAILSCALE_HTTPS_PORT: u16 = 8443;
 pub const DEFAULT_GAMES_FILE: &str = "games.json";
 pub const DEFAULT_VIDEO_FPS: u32 = 60;
 pub const DEFAULT_VIDEO_BITRATE: &str = "6000k";
+pub const DEFAULT_VIDEO_MAX_HEIGHT: u32 = 1080;
+pub const DEFAULT_RECONNECT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -20,6 +23,12 @@ pub struct AppConfig {
     pub extra_steam_paths: Vec<String>,
     pub video_fps: u32,
     pub video_bitrate: String,
+    /// Altura máxima do vídeo enviado; `0` mantém a resolução nativa da tela.
+    pub video_max_height: u32,
+    /// Por quanto tempo a autorização sobrevive a uma queda involuntária do convidado.
+    pub reconnect_secs: u64,
+    /// Nomes extras aceitos no cabeçalho `Host` (o da URL do Tailscale entra sozinho).
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -33,6 +42,9 @@ impl Default for AppConfig {
             extra_steam_paths: Vec::new(),
             video_fps: DEFAULT_VIDEO_FPS,
             video_bitrate: DEFAULT_VIDEO_BITRATE.to_string(),
+            video_max_height: DEFAULT_VIDEO_MAX_HEIGHT,
+            reconnect_secs: DEFAULT_RECONNECT_SECS,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -87,7 +99,11 @@ impl AppConfig {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            cfg.bind_addr = b.to_string();
+            if b.parse::<std::net::IpAddr>().is_ok() {
+                cfg.bind_addr = b.to_string();
+            } else {
+                tracing::warn!("DEIXAJOGAR_BIND inválido ('{b}'); usando {DEFAULT_BIND}");
+            }
         }
         if let Some(u) = vars
             .get("DEIXAJOGAR_TAILSCALE_URL")
@@ -129,6 +145,31 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
         {
             cfg.video_bitrate = br.to_string();
+        }
+        if let Some(h) = vars
+            .get("DEIXAJOGAR_VIDEO_MAX_HEIGHT")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&h| h == 0 || (240..=4320).contains(&h))
+        {
+            cfg.video_max_height = h & !1; // H.264 4:2:0 exige altura par
+        }
+        if let Some(secs) = vars
+            .get("DEIXAJOGAR_RECONNECT_SECS")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|s| (1..=600).contains(s))
+        {
+            cfg.reconnect_secs = secs;
+        }
+        if let Some(hosts) = vars.get("DEIXAJOGAR_ALLOWED_HOSTS") {
+            cfg.allowed_hosts = hosts
+                .split([';', ','])
+                .map(host_name)
+                .filter(|h| !h.is_empty())
+                .collect();
+        }
+        if let Some((_, rest)) = cfg.tailscale_url.split_once("://") {
+            cfg.allowed_hosts
+                .push(host_name(rest.split('/').next().unwrap_or("")));
         }
 
         cfg
@@ -178,7 +219,7 @@ INVALID_LINE_WITHOUT_EQUALS
         let empty = HashMap::new();
         let cfg = AppConfig::from_map(&empty);
         assert_eq!(cfg.port, 7878);
-        assert_eq!(cfg.bind_addr, "0.0.0.0");
+        assert_eq!(cfg.bind_addr, "127.0.0.1", "a rede local só entra por escolha explícita");
         assert_eq!(cfg.tailscale_url, "https://seu-pc.sua-tailnet.ts.net:8443");
         assert_eq!(cfg.tailscale_https_port, 8443);
         assert_eq!(cfg.video_fps, 60);
@@ -220,5 +261,34 @@ INVALID_LINE_WITHOUT_EQUALS
             cfg.tailscale_serve_command(),
             "tailscale serve --bg --https=9443 http://127.0.0.1:9000"
         );
+    }
+
+    #[test]
+    fn invalid_bind_never_opens_to_the_network() {
+        let cfg = |v: &str| {
+            AppConfig::from_map(&HashMap::from([("DEIXAJOGAR_BIND".to_string(), v.to_string())]))
+        };
+        assert_eq!(cfg("127.0.0.l").bind_addr, "127.0.0.1");
+        assert_eq!(cfg("0.0.0.0").bind_addr, "0.0.0.0");
+    }
+
+    #[test]
+    fn reads_video_height_reconnect_and_hosts() {
+        let map: HashMap<String, String> = [
+            ("DEIXAJOGAR_VIDEO_MAX_HEIGHT", "0"),
+            ("DEIXAJOGAR_RECONNECT_SECS", "45"),
+            ("DEIXAJOGAR_ALLOWED_HOSTS", "Jogos.exemplo.com:443; outro.exemplo.com"),
+            ("DEIXAJOGAR_TAILSCALE_URL", "https://pc.exemplo.com:8443/"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let cfg = AppConfig::from_map(&map);
+        assert_eq!(cfg.video_max_height, 0);
+        assert_eq!(cfg.reconnect_secs, 45);
+        assert_eq!(
+            cfg.allowed_hosts,
+            ["jogos.exemplo.com", "outro.exemplo.com", "pc.exemplo.com"]
+        );
+        assert_eq!(AppConfig::default().video_max_height, 1080);
     }
 }

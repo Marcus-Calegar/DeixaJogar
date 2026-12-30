@@ -11,10 +11,14 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 - [x] Descoberta automática de jogos da Steam (`libraryfolders.vdf` + `appmanifest_*.acf`) + suporte opcional a `games.json`.
 - [x] Lobby web responsivo (`/`) com identificação automática via cabeçalhos do `tailscale serve`.
 - [x] Painel do Anfitrião (`/host.html`) restrito a loopback puro (`is_local_host`), com alertas sonoros, aprovação/recusa, Kill Switch e visualizador do Controle 2 em tempo real.
-- [x] Captura de tela via FFmpeg (`ddagrab` + `h264_nvenc` com fallback `libx264`), reinício automático em quedas de tela cheia e envio RTP H.264.
-- [x] Player web (`/play.html`) estilo YouTube com `100dvh`, tela cheia, métricas (Ping/FPS/resolução), watchdog de 15s, botões de recuperação (**Voltar ao Lobby**, **Tentar Novamente**, **Tocar Vídeo**) e controle virtual na tela.
+- [x] Captura de tela via FFmpeg (`ddagrab` + `h264_nvenc` com fallback `libx264`), reinício automático com numeração RTP contínua, novas tentativas até a tela voltar, limite de altura configurável e envio RTP H.264.
+- [x] Player web (`/play.html`) estilo YouTube com `100dvh`, tela cheia, métricas (Ping/FPS/resolução), aviso de vídeo parado, reconexão automática à mesma partida, botões de recuperação (**Voltar ao Lobby**, **Tentar Novamente**, **Tocar Vídeo**) e controle virtual completo na tela (analógicos, gatilhos, L3/R3).
 - [x] Controle 2 virtual Xbox 360 via `vigem-client` em thread OS dedicada (com fallback seguro em modo telemetria se o driver não estiver instalado).
 - [x] Testes unitários cobrindo configuração `.env`, parser Steam, mapeamento Gamepad (incluindo inversão de eixo Y), guard `is_local_host`, argumentos FFmpeg e negociação real WebRTC/ICE IPv4.
+
+- [x] Autorização individual por pedido (cookie `HttpOnly`), validação de `Host`/`Origin`, expiração e cancelamento de pedidos.
+- [x] Controle neutralizado após 300 ms sem pacotes e descarte de pacotes fora de ordem.
+- [x] CI no Windows (clippy + testes) e testes ponta a ponta no Chromium com vídeo sintético.
 
 ---
 
@@ -26,7 +30,9 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 4. **Instalação manual do ViGEmBus:** o driver de controle virtual não é instalado automaticamente pelo app; enquanto ausente, o servidor roda em modo telemetria.
 5. **Escopo atual de controles:** focado em controles reconhecidos nativamente pelo Windows (XInput / W3C Standard Gamepad). Controles PlayStation (DualShock 4 / DualSense), Nintendo e genéricos sem mapeamento padrão ainda não possuem emulação dedicada (ex.: DS4 virtual) nem retorno de vibração (*rumble*).
 6. **Apenas 1 convidado por vez:** o estado atual suporta somente uma sessão ativa (Controle 2).
-7. **Sem `Audio`/`Microphone` ou chat de voz integrado:** por enquanto assume-se que os amigos conversam por fora (Discord/WhatsApp).
+7. **ViGEmBus aposentado:** o driver [não recebe mais atualizações](https://docs.nefarius.at/projects/ViGEm/End-of-Life/). Continua funcionando, mas é preciso acompanhar alternativas antes de investir em novas emulações sobre ele.
+8. **Sem licença definida:** falta um arquivo `LICENSE`; sem ele o código não é formalmente open source.
+9. **Sem `Audio`/`Microphone` ou chat de voz integrado:** por enquanto assume-se que os amigos conversam por fora (Discord/WhatsApp).
 
 ---
 
@@ -34,10 +40,10 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 
 ### Curto prazo
 - [ ] **Áudio do jogo em baixa latência:** captura WASAPI loopback + encoder Opus + `TrackLocalStaticRTP` de áudio no WebRTC.
-- [ ] **Validar e estabilizar streaming no celular (Android/iOS):** garantir primeiro frame rápido, reconexão limpa e opção de ajustar FPS/bitrate pela interface do player.
+- [ ] **Validar streaming em celulares reais (Android/iOS):** primeiro frame, reconexão ao trocar de rede e opção de ajustar FPS/bitrate pela interface do player.
 - [ ] **Orientação/script opcional de Firewall do Windows** para liberar tráfego UDP de entrada do `deixajogar.exe` apenas nas redes necessárias (Tailscale/LAN).
 - [ ] **Botão de pausa/mute de imagem (privacidade)** caso o jogo feche ou o anfitrião dê `Alt+Tab` para outro aplicativo.
-- [ ] **Verificação automatizada de captura/tela cheia** com testes de integração mais próximos do fluxo real.
+- [ ] **Validar no Windows real** a troca de resolução/tela cheia com `ddagrab` e NVENC, inclusive em telas acima de 1080p.
 
 ### Médio prazo
 - [ ] **Suporte a mais controles:** emulação DualShock 4 (para jogos que aproveitam ícones/touchpad PS) e remapeamento customizável de botões no navegador.

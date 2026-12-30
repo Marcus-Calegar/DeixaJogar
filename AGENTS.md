@@ -27,12 +27,15 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
 | `src/api.rs` | Rotas REST e WebSockets (`axum 0.8`) | Novos endpoints, fluxo de aprovação/recusa, headers |
 | `src/games.rs` | Descoberta de jogos Steam + `games.json` | Novos launchers (Epic/GOG), filtros, `launch_game` |
 | `src/capture.rs` | Pipeline FFmpeg (`ddagrab` + `h264_nvenc` / `libx264`) | Resolução, codec, GOP, bitrate, reinício automático, áudio futuro |
+| `src/requests.rs` | Fila de pedidos, segredo de cada pedido, expiração e cancelamento | Prazo e tamanho da fila |
+| `src/security.rs` | Validação de `Host`/`Origin` e cabeçalhos de proteção | Regras contra CSRF e DNS rebinding |
 | `src/rtc.rs` | Negociação WebRTC (`webrtc 0.17`), ICE IPv4 e DataChannel `"gamepad"` | Perfis H.264/Opus, `SettingEngine`, canais de dados (ex.: rumble) |
 | `src/gamepad.rs` | Mapeamento W3C Gamepad -> `vigem-client` (Xbox 360) | Layout de botões, deadzones, futuros perfis DS4 |
 | `web/index.html` + `web/lobby.js` | Página do lobby (convidado) | Textos, filtros, visual dos cards de jogos, fluxo de espera |
 | `web/play.html` + `web/player.js` | Player WebRTC (estilo YouTube) | Controles na tela, overlay, métricas, reconexão |
-| `web/host.html` + `web/host.js` | Painel do Anfitrião (somente local) | Alerta sonoro, controles de sessão, visualizador do Controle 2 |
+| `web-host/host.html` + `web-host/host.js` | Painel do Anfitrião (somente local) | Alerta sonoro, controles de sessão, visualizador do Controle 2 |
 | `web/styles.css` | Tema escuro e layout responsivo (`100dvh`) | Cores, tipografia, responsividade mobile |
+| `src/api_tests.rs` + `tests/e2e/` | Testes das rotas e ponta a ponta (servidor real + Chromium) | Novo cenário para cada defeito corrigido |
 | `scripts/start-host.ps1` | Script de execução local (lê `.env`) | Automação de inicialização no Windows |
 | `.env.example` | Modelo de variáveis de ambiente | Documentar toda nova env var adicionada em `src/config.rs` |
 | `ROADMAP.md` | Estado, falhas conhecidas e próximos passos | Atualizar sempre que corrigir um bug ou concluir um objetivo |
@@ -50,13 +53,19 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
    - Nos testes, use apenas endereços de exemplo/documentação (ex.: `100.64.0.10`, `192.168.1.10`, `198.51.100.10`, `seu-pc.sua-tailnet.ts.net`).
 3. **Segurança do Painel do Anfitrião:**
    - Mantenha `/host`, `/host.html`, `/host.js`, `/api/host/*` e `/ws/host` protegidos por `is_local_host` (loopback puro **sem** `Tailscale-User-Login`, `Tailscale-User-Name`, `X-Forwarded-For` ou `Forwarded`).
+   - Os arquivos do painel ficam em `web-host/`, **fora** de `web/`: o `ServeDir` decodifica URLs e serviria `/host%2Ehtml` sem passar pela guarda.
+   - Toda rota passa por `security::guard`. Não a remova nem aceite `Origin` diferente do `Host`.
+   - Credenciais (token da sessão, segredo do pedido) nunca entram em `HostEvent`, `LobbyEvent`, URL ou log.
    - Nunca execute comandos arbitrários vindos do cliente; `launch_game` só pode abrir entradas confiáveis do catálogo do host.
 4. **Cuidados técnicos já aprendidos (evitar regressões):**
    - **`axum 0.8`:** parâmetros de rota usam `{id}`, nunca `:id`.
    - **`webrtc 0.17`:** não atualizar às cegas para `0.21+` (API Sans-I/O incompatível). Mantenha sanitização de `sdpMid: ""`, filtro `NetworkType::Udp4` + `is_usable_ice_ipv4` e `gathering_complete_promise()` na `SDP Answer`.
    - **Gamepad W3C → XInput:** na Web Gamepad API, eixo Y `-1.0` é **cima**; no XInput, `thumb_ly/ry` positivo é **cima** (mantenha a inversão em `src/gamepad.rs`).
    - **Mobile CSS:** preserve `height: 100dvh` e os botões de recuperação no overlay de `/play.html` para que o usuário nunca fique preso no celular.
-   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/play.html` e `web/host.html`.
+   - **Reinício do FFmpeg:** passe todo RTP por `RtpContinuity`. Sem numeração contínua o navegador congela a imagem por dezenas de segundos.
+   - **Conexão x sessão:** cada WebSocket tem um id. Só a conexão corrente mexe no controle ou na sessão; uma queda mantém a autorização por `DEIXAJOGAR_RECONNECT_SECS`.
+   - **Controle:** os pacotes levam `seq` e o servidor solta tudo após 300 ms de silêncio. Mantenha o envio periódico em `web/player.js`.
+   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/play.html` e `web-host/host.html`.
 5. **Atualização contínua:**
    - Sempre que adicionar variável de ambiente, atualize `.env.example` e `README.md`.
    - Sempre que resolver uma falha conhecida ou concluir uma etapa, atualize **`ROADMAP.md`**.
@@ -68,6 +77,9 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
 ```powershell
 # Rodar todos os testes unitários e de negociação WebRTC
 cargo test
+
+# Testes ponta a ponta (Linux/WSL, com ffmpeg e Node.js)
+cargo build && node tests/e2e/run.mjs
 
 # Compilar versão otimizada para menor latência
 cargo build --release

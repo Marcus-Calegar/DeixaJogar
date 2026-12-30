@@ -1,5 +1,4 @@
-const params = new URLSearchParams(location.search);
-const sessionToken = params.get("session");
+// A autorização de jogo fica em um cookie HttpOnly: este script não a vê nem precisa dela.
 
 const playerStage = document.getElementById("playerStage");
 const remoteVideo = document.getElementById("remoteVideo");
@@ -19,22 +18,43 @@ const toggleVPadBtn = document.getElementById("toggleVPadBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 const virtualPad = document.getElementById("virtualPad");
 
+const leaveBtn = document.getElementById("leaveBtn");
+
+const CONNECT_LIMIT_MS = 15000; // negociar WebRTC
+const FRAME_LIMIT_MS = 8000; // sem quadro novo depois de conectado
+const DISCONNECTED_LIMIT_MS = 4000; // tolerância a oscilação curta antes de refazer a conexão
+const RECONNECT_WINDOW_MS = 30000; // igual ao prazo padrão do servidor
+
 let ws = null;
 let pc = null;
 let dc = null;
 let lastPingMs = null;
 let lastFps = null;
 let videoResolution = "";
-let virtualButtonsMask = 0;
 let lastSentJson = "";
 let lastSentAt = 0;
+let packetSeq = 0;
 let sessionEnded = false;
+let needsTap = false;
+let stalled = false;
+
+// Estado do controle na tela
+let virtualButtonsMask = 0;
+const virtualTriggers = { lt: 0, rt: 0 };
+const virtualAxes = { lx: 0, ly: 0, rx: 0, ry: 0 };
+
+// Relógios da conexão atual
 let iceWatchdog = null;
-let remoteDescSet = false;
-let pendingCandidates = [];
+let disconnectedTimer = null;
 let pingTimer = null;
 let statsTimer = null;
-let hasReceivedVideoFrame = false;
+let framesDecoded = 0;
+let lastFrameAt = 0;
+
+// Reconexão automática
+let reconnectTimer = null;
+let reconnectSince = null;
+let reconnectTries = 0;
 
 function showOverlay(title, body, opts = {}) {
   const { hideSpinner = false, detail = "", showRetry = false, showPlayNow = false } = opts;
@@ -53,18 +73,10 @@ function hideOverlay() {
 }
 
 function clearTimers() {
-  if (iceWatchdog) {
-    clearTimeout(iceWatchdog);
-    iceWatchdog = null;
-  }
-  if (pingTimer) {
-    clearInterval(pingTimer);
-    pingTimer = null;
-  }
-  if (statsTimer) {
-    clearInterval(statsTimer);
-    statsTimer = null;
-  }
+  clearTimeout(iceWatchdog);
+  clearTimeout(disconnectedTimer);
+  clearInterval(pingTimer);
+  clearInterval(statsTimer);
 }
 
 function updateMetrics() {
@@ -113,10 +125,14 @@ function tryPlayVideo() {
   remoteVideo
     .play()
     .then(() => {
-      hideOverlay();
+      needsTap = false;
+      if (framesDecoded > 0) hideOverlay();
     })
     .catch((err) => {
+      // Trocar o vídeo durante uma reconexão interrompe o play() anterior; não é bloqueio
+      if (err.name === "AbortError") return;
       console.warn("Autoplay bloqueado pelo navegador:", err);
+      needsTap = true;
       showOverlay(
         "Toque para iniciar o vídeo",
         "O navegador pausou a reprodução automática.",
@@ -134,11 +150,15 @@ function applyDeadzone(val, dz = 0.04) {
 function readGamepadPacket() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   const gp = Array.from(pads).find((p) => p && p.connected);
+  const usingVirtual =
+    virtualButtonsMask !== 0 ||
+    Object.values(virtualTriggers).some(Boolean) ||
+    Object.values(virtualAxes).some(Boolean);
 
   if (gp) {
     gamepadBadge.className = "badge ok";
     gamepadBadge.innerHTML = `<span class="dot"></span> Controle conectado`;
-  } else if (virtualButtonsMask !== 0) {
+  } else if (usingVirtual) {
     gamepadBadge.className = "badge ok";
     gamepadBadge.innerHTML = `<span class="dot"></span> Controle na tela`;
   } else {
@@ -185,7 +205,15 @@ function readGamepadPacket() {
     ry = Number(applyDeadzone(gp.axes[3] ?? 0).toFixed(3));
   }
 
-  return { buttons, lt, rt, lx, ly, rx, ry };
+  return {
+    buttons,
+    lt: Math.max(lt, virtualTriggers.lt),
+    rt: Math.max(rt, virtualTriggers.rt),
+    lx: lx || virtualAxes.lx,
+    ly: ly || virtualAxes.ly,
+    rx: rx || virtualAxes.rx,
+    ry: ry || virtualAxes.ry,
+  };
 }
 
 function pollGamepadLoop() {
@@ -193,9 +221,13 @@ function pollGamepadLoop() {
     const pkt = readGamepadPacket();
     const json = JSON.stringify(pkt);
     const now = performance.now();
-    // Envia imediatamente se mudou ou heartbeat de ~20 Hz
+    // Envia se mudou ou a cada 50 ms. O servidor solta tudo após 300 ms sem pacotes e usa `seq`
+    // para descartar os que chegam fora de ordem.
     if (json !== lastSentJson || now - lastSentAt >= 50) {
-      dc.send(json);
+      packetSeq = (packetSeq + 1) >>> 0;
+      try {
+        dc.send(JSON.stringify({ seq: packetSeq, ...pkt }));
+      } catch (_) {} // canal fechando: a reconexão cuida
       lastSentJson = json;
       lastSentAt = now;
     }
@@ -203,45 +235,126 @@ function pollGamepadLoop() {
   requestAnimationFrame(pollGamepadLoop);
 }
 
-remoteVideo.addEventListener("loadedmetadata", () => {
+function updateResolution() {
   if (remoteVideo.videoWidth > 0 && remoteVideo.videoHeight > 0) {
     videoResolution = `${remoteVideo.videoWidth}x${remoteVideo.videoHeight}`;
-    hasReceivedVideoFrame = true;
-    updateMetrics();
-    hideOverlay();
-  }
-});
-
-remoteVideo.addEventListener("resize", () => {
-  if (remoteVideo.videoWidth > 0 && remoteVideo.videoHeight > 0) {
-    videoResolution = `${remoteVideo.videoWidth}x${remoteVideo.videoHeight}`;
-    hasReceivedVideoFrame = true;
     updateMetrics();
   }
+}
+remoteVideo.addEventListener("loadedmetadata", updateResolution);
+remoteVideo.addEventListener("resize", updateResolution);
+remoteVideo.addEventListener("loadeddata", () => {
+  // Primeiro quadro pronto: mostra já, sem esperar a próxima coleta de estatísticas
+  if (!needsTap && !sessionEnded) hideOverlay();
 });
 
-async function startWebRTC() {
+/** Derruba a conexão atual sem disparar os tratadores dela. */
+function teardown() {
   clearTimers();
-  remoteDescSet = false;
-  pendingCandidates = [];
-  hasReceivedVideoFrame = false;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (ws) {
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    ws.close();
+  }
+  if (pc) {
+    pc.ontrack = pc.onicecandidate = null;
+    pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
+    pc.close();
+  }
+  ws = pc = dc = null;
+}
 
-  if (!sessionToken) {
-    showOverlay("Sessão ausente", "Volte ao lobby e peça permissão para jogar.", {
-      hideSpinner: true,
-      showRetry: false,
-    });
+function endSession(title, body) {
+  sessionEnded = true;
+  teardown();
+  setRtcBadge("closed");
+  showOverlay(title, body, { hideSpinner: true });
+}
+
+/** Queda involuntária: tenta voltar sozinho enquanto o servidor guarda a autorização. */
+function connectionLost(detail) {
+  if (sessionEnded || reconnectTimer) return;
+  teardown();
+  setRtcBadge("disconnected");
+  reconnectSince ??= Date.now();
+
+  if (Date.now() - reconnectSince > RECONNECT_WINDOW_MS) {
+    showOverlay(
+      "Não foi possível conectar",
+      "Confira sua internet e o Tailscale. No PC do anfitrião, o Firewall do Windows precisa liberar UDP para o DeixaJogar.",
+      { hideSpinner: true, showRetry: true, detail }
+    );
     return;
   }
+  showOverlay("Reconectando...", "A conexão caiu. Voltando para a mesma partida.", {
+    showRetry: true,
+    detail,
+  });
+  const delay = Math.min(500 * 2 ** reconnectTries++, 4000);
+  reconnectTimer = setTimeout(reconnect, delay);
+}
 
-  showOverlay(
-    "Conectando ao PC do anfitrião...",
-    "Estabelecendo vídeo em tempo real via WebRTC.",
-    { detail: "Iniciando sinalização..." }
-  );
+async function reconnect() {
+  reconnectTimer = null;
+  try {
+    const res = await fetch("/api/session", { signal: AbortSignal.timeout(4000) });
+    const { active } = await res.json();
+    if (sessionEnded || ws || reconnectTimer) return;
+    if (!active) {
+      endSession("Sessão encerrada", "Sua autorização terminou. Volte ao lobby para pedir de novo.");
+      return;
+    }
+  } catch (_) {
+    connectionLost("Sem resposta do PC do anfitrião");
+    return;
+  }
+  startWebRTC();
+}
+
+function retryNow() {
+  if (sessionEnded) return;
+  teardown();
+  reconnectSince = null;
+  reconnectTries = 0;
+  showOverlay("Reconectando...", "Voltando para a mesma partida.");
+  reconnect();
+}
+
+function checkFrames(decoded) {
+  const now = performance.now();
+  if (decoded > framesDecoded) {
+    framesDecoded = decoded;
+    lastFrameAt = now;
+    if (!needsTap) hideOverlay();
+    stalled = false;
+  } else if (!stalled && !document.hidden && now - lastFrameAt > FRAME_LIMIT_MS) {
+    stalled = true;
+    showOverlay(
+      framesDecoded > 0 ? "A imagem parou" : "Conectado, mas sem vídeo",
+      "O PC do anfitrião está tentando recuperar a captura da tela. Isto some sozinho quando a imagem voltar.",
+      { showRetry: true }
+    );
+  }
+}
+
+function startWebRTC() {
+  teardown();
+  framesDecoded = 0;
+  stalled = false;
+  let remoteDescSet = false;
+  let pendingCandidates = [];
+
+  if (reconnectSince === null) {
+    showOverlay(
+      "Conectando ao PC do anfitrião...",
+      "Estabelecendo vídeo em tempo real via WebRTC.",
+      { detail: "Iniciando sinalização..." }
+    );
+  }
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws/signal?session=${encodeURIComponent(sessionToken)}`);
+  ws = new WebSocket(`${proto}//${location.host}/ws/signal`);
 
   pc = new RTCPeerConnection({ iceServers: [] });
   pc.addTransceiver("video", { direction: "recvonly" });
@@ -253,10 +366,7 @@ async function startWebRTC() {
 
   pc.ontrack = (event) => {
     if (event.track.kind === "video") {
-      remoteVideo.muted = true;
-      remoteVideo.playsInline = true;
-      const stream = event.streams[0] || new MediaStream([event.track]);
-      remoteVideo.srcObject = stream;
+      remoteVideo.srcObject = event.streams[0] || new MediaStream([event.track]);
       for (const receiver of pc.getReceivers()) {
         if (receiver.track.kind === "video" && "playoutDelayHint" in receiver) {
           receiver.playoutDelayHint = 0;
@@ -272,53 +382,45 @@ async function startWebRTC() {
     }
   };
 
+  const iceDetail = () => `ICE: ${pc.iceConnectionState} · Conn: ${pc.connectionState}`;
   pc.oniceconnectionstatechange = () => {
-    overlayDetail.textContent = `ICE: ${pc.iceConnectionState} · Conn: ${pc.connectionState}`;
+    overlayDetail.textContent = iceDetail();
   };
 
   pc.onconnectionstatechange = () => {
     setRtcBadge(pc.connectionState);
+    clearTimeout(disconnectedTimer);
     if (pc.connectionState === "connected") {
-      if (iceWatchdog) {
-        clearTimeout(iceWatchdog);
-        iceWatchdog = null;
-      }
-      if (!hasReceivedVideoFrame) {
-        showOverlay(
-          "Conectado! Aguardando primeiro frame...",
-          "Recebendo stream H.264 do anfitrião.",
-          { detail: "Se demorar, confira se o jogo/tela está ativo no PC." }
-        );
-      } else {
-        hideOverlay();
-      }
-    } else if (pc.connectionState === "failed" && !sessionEnded) {
-      clearTimers();
-      showOverlay(
-        "Falha na conexão WebRTC",
-        "Não foi possível conectar via UDP ao PC do anfitrião. Verifique se ambos estão no mesmo Wi-Fi ou Tailscale.",
-        {
-          hideSpinner: true,
-          showRetry: true,
-          detail: `ICE: ${pc.iceConnectionState} · Conn: ${pc.connectionState}`,
+      clearTimeout(iceWatchdog);
+      reconnectSince = null;
+      reconnectTries = 0;
+      if (framesDecoded === 0) {
+        lastFrameAt = performance.now();
+        if (!needsTap) {
+          showOverlay(
+            "Conectado! Aguardando primeiro frame...",
+            "Recebendo stream H.264 do anfitrião.",
+            { detail: "Se demorar, confira se o jogo/tela está ativo no PC." }
+          );
         }
-      );
+      }
+      clearInterval(statsTimer);
+      statsTimer = setInterval(collectStats, 1000);
+    } else if (pc.connectionState === "failed") {
+      connectionLost(iceDetail());
+    } else if (pc.connectionState === "disconnected") {
+      const detail = iceDetail();
+      disconnectedTimer = setTimeout(() => connectionLost(detail), DISCONNECTED_LIMIT_MS);
     }
   };
 
   iceWatchdog = setTimeout(() => {
-    if (!sessionEnded && pc && pc.connectionState !== "connected") {
-      showOverlay(
-        "Tempo esgotado na conexão",
-        "A conexão direta WebRTC demorou mais de 15s. Confira se o Firewall do Windows está liberando UDP para o DeixaJogar.",
-        {
-          hideSpinner: true,
-          showRetry: true,
-          detail: `ICE: ${pc.iceConnectionState} · Conn: ${pc.connectionState}`,
-        }
-      );
-    }
-  }, 15000);
+    showOverlay(
+      "Tempo esgotado na conexão",
+      "A conexão direta WebRTC demorou mais de 15s. Confira se o Firewall do Windows está liberando UDP para o DeixaJogar.",
+      { hideSpinner: true, showRetry: true, detail: iceDetail() }
+    );
+  }, CONNECT_LIMIT_MS);
 
   ws.onopen = async () => {
     try {
@@ -329,10 +431,6 @@ async function startWebRTC() {
       console.warn("Erro ao criar offer WebRTC:", err);
       showOverlay("Erro WebRTC", String(err), { hideSpinner: true, showRetry: true });
     }
-  };
-
-  ws.onerror = (ev) => {
-    console.warn("Erro no WebSocket de sinalização:", ev);
   };
 
   ws.onmessage = async (event) => {
@@ -357,70 +455,47 @@ async function startWebRTC() {
       } else if (msg.type === "encoder_info") {
         encoderText.textContent = `Encoder: ${msg.encoder}`;
       } else if (msg.type === "session_ended") {
-        sessionEnded = true;
-        clearTimers();
-        showOverlay("Sessão encerrada", msg.reason || "O anfitrião encerrou a transmissão.", {
-          hideSpinner: true,
-          showRetry: false,
-        });
-        if (pc) pc.close();
+        endSession("Sessão encerrada", msg.reason || "O anfitrião encerrou a transmissão.");
+      } else if (msg.type === "replaced") {
+        // Não reconecta: as duas abas ficariam se derrubando
+        endSession("Aberto em outra aba", "Esta partida continua na aba ou aparelho mais recente.");
       } else if (msg.type === "error") {
-        clearTimers();
-        showOverlay("Erro no streaming", msg.message, {
-          hideSpinner: true,
-          showRetry: true,
-        });
+        teardown();
+        showOverlay("Erro no streaming", msg.message, { hideSpinner: true, showRetry: true });
       }
     } catch (err) {
       console.warn("Erro ao processar mensagem de sinalização:", err, event.data);
     }
   };
 
-  ws.onclose = (ev) => {
-    if (!sessionEnded) {
-      clearTimers();
-      showOverlay(
-        "Desconectado",
-        "A sessão foi encerrada ou expirou. Volte ao lobby para solicitar novamente.",
-        {
-          hideSpinner: true,
-          showRetry: false,
-          detail: ev.code ? `WS close code: ${ev.code}` : "",
-        }
-      );
-    }
-  };
+  ws.onclose = () => connectionLost("Sinalização interrompida");
 
   // Ping RTT a cada 2s
   pingTimer = setInterval(() => {
-    if (!sessionEnded && ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "ping", ts: performance.now() }));
     }
   }, 2000);
+}
 
-  // Estatística de FPS e resolução via getStats()
-  statsTimer = setInterval(async () => {
-    if (!pc || sessionEnded) return;
-    try {
-      const stats = await pc.getStats();
-      stats.forEach((report) => {
-        if (report.type === "inbound-rtp" && report.kind === "video") {
-          if (typeof report.framesPerSecond === "number") {
-            lastFps = report.framesPerSecond;
-          }
-          if (report.framesDecoded > 0 && !hasReceivedVideoFrame) {
-            hasReceivedVideoFrame = true;
-            hideOverlay();
-          }
-          updateMetrics();
-        }
-      });
-    } catch (err) {
-      console.warn("Erro ao coletar stats WebRTC:", err);
-    }
-  }, 1000);
-
-  requestAnimationFrame(pollGamepadLoop);
+// Estatística de FPS e vigia de vídeo parado
+async function collectStats() {
+  const current = pc;
+  try {
+    const stats = await current.getStats();
+    if (current !== pc) return;
+    let decoded = 0;
+    stats.forEach((report) => {
+      if (report.type === "inbound-rtp" && report.kind === "video") {
+        decoded = report.framesDecoded || 0;
+        lastFps = report.framesPerSecond ?? 0;
+      }
+    });
+    updateMetrics();
+    checkFrames(decoded);
+  } catch (err) {
+    console.warn("Erro ao coletar stats WebRTC:", err);
+  }
 }
 
 // Botões da barra e overlay
@@ -429,38 +504,110 @@ playNowBtn.addEventListener("click", () => {
 });
 
 retryBtn.addEventListener("click", () => {
-  location.reload();
+  retryNow();
 });
 
+// Sair de propósito encerra a sessão na hora, sem esperar o prazo de reconexão
+for (const link of [leaveBtn, backLobbyBtn]) {
+  link.addEventListener("click", (e) => {
+    if (sessionEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
+    e.preventDefault();
+    sessionEnded = true;
+    ws.send(JSON.stringify({ type: "leave" }));
+    setTimeout(() => {
+      location.href = "/";
+    }, 150);
+  });
+}
+
+// A página inteira vai para tela cheia, para o controle na tela e o Sair continuarem acessíveis
 fullscreenBtn.addEventListener("click", () => {
-  if (!document.fullscreenElement) {
-    playerStage.requestFullscreen?.().catch(() => {});
+  const root = document.documentElement;
+  const request = root.requestFullscreen || root.webkitRequestFullscreen;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  } else if (request) {
+    Promise.resolve(request.call(root)).catch(() => {});
   } else {
-    document.exitFullscreen?.().catch(() => {});
+    document.body.classList.toggle("immersive");
   }
 });
 
 toggleVPadBtn.addEventListener("click", () => {
   virtualPad.classList.toggle("hidden");
+  releaseVirtualPad();
 });
 
 // Eventos touch/mouse do controle virtual
 for (const btn of document.querySelectorAll(".vpad-btn")) {
-  const bit = Number(btn.dataset.bit);
-  const press = (e) => {
+  const bit = Number(btn.dataset.bit) || 0;
+  const trigger = btn.dataset.trigger;
+  const set = (down) => (e) => {
     e.preventDefault();
-    virtualButtonsMask |= bit;
-    btn.classList.add("pressed");
+    if (trigger) virtualTriggers[trigger] = down ? 255 : 0;
+    else if (down) virtualButtonsMask |= bit;
+    else virtualButtonsMask &= ~bit;
+    btn.classList.toggle("pressed", down);
   };
-  const release = (e) => {
-    e.preventDefault();
-    virtualButtonsMask &= ~bit;
-    btn.classList.remove("pressed");
-  };
-  btn.addEventListener("pointerdown", press);
-  btn.addEventListener("pointerup", release);
-  btn.addEventListener("pointercancel", release);
-  btn.addEventListener("pointerleave", release);
+  btn.addEventListener("pointerdown", set(true));
+  for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+    btn.addEventListener(type, set(false));
+  }
 }
 
+for (const stick of document.querySelectorAll(".vpad-stick")) {
+  const side = stick.dataset.stick;
+  const knob = stick.querySelector(".vpad-knob");
+  let pointer = null;
+  const move = (x, y) => {
+    virtualAxes[`${side}x`] = Number(applyDeadzone(x, 0.12).toFixed(3));
+    virtualAxes[`${side}y`] = Number(applyDeadzone(y, 0.12).toFixed(3));
+    knob.style.transform = `translate(${x * 32}px, ${y * 32}px)`;
+  };
+  const track = (e) => {
+    if (e.pointerId !== pointer) return;
+    e.preventDefault();
+    const box = stick.getBoundingClientRect();
+    const x = (e.clientX - box.left - box.width / 2) / (box.width / 2);
+    const y = (e.clientY - box.top - box.height / 2) / (box.height / 2);
+    const len = Math.max(1, Math.hypot(x, y));
+    move(x / len, y / len); // y negativo é cima, como na Gamepad API
+  };
+  stick.addEventListener("pointerdown", (e) => {
+    pointer = e.pointerId;
+    stick.setPointerCapture(e.pointerId);
+    track(e);
+  });
+  stick.addEventListener("pointermove", track);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    stick.addEventListener(type, (e) => {
+      if (e.pointerId !== pointer) return;
+      pointer = null;
+      move(0, 0);
+    });
+  }
+}
+
+function releaseVirtualPad() {
+  virtualButtonsMask = 0;
+  for (const k in virtualTriggers) virtualTriggers[k] = 0;
+  for (const k in virtualAxes) virtualAxes[k] = 0;
+  for (const el of virtualPad.querySelectorAll(".pressed")) el.classList.remove("pressed");
+  for (const el of virtualPad.querySelectorAll(".vpad-knob")) el.style.transform = "";
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    releaseVirtualPad();
+    return;
+  }
+  lastFrameAt = performance.now();
+  // Voltou do segundo plano com a conexão caída: não espere o próximo intervalo
+  if (!sessionEnded && !ws) retryNow();
+});
+window.addEventListener("online", () => {
+  if (!sessionEnded && !ws) retryNow();
+});
+
+requestAnimationFrame(pollGamepadLoop);
 startWebRTC();

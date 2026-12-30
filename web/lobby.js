@@ -15,7 +15,75 @@ const openPlayBtn = document.getElementById("openPlayBtn");
 const closeModalBtn = document.getElementById("closeModalBtn");
 
 let allGames = [];
-let pendingRequestId = null;
+// Pedido em aberto: { id, secret, gameName }. O segredo só existe nesta aba.
+let pendingRequest = null;
+let pollTimer = null;
+
+function setPendingRequest(req) {
+  pendingRequest = req;
+  clearInterval(pollTimer);
+  if (req) {
+    sessionStorage.setItem("deixajogar_request", JSON.stringify(req));
+    // O WebSocket avisa na hora; a consulta periódica cobre quedas (ex.: tela do celular apagada)
+    pollTimer = setInterval(checkPendingRequest, 4000);
+  } else {
+    sessionStorage.removeItem("deixajogar_request");
+  }
+}
+
+function requestAction(req, action) {
+  return fetch(`/api/requests/${encodeURIComponent(req.id)}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secret: req.secret }),
+  });
+}
+
+function showWaiting(gameName) {
+  modalSpinner.style.display = "block";
+  openPlayBtn.style.display = "none";
+  closeModalBtn.textContent = "Cancelar pedido";
+  modalTitle.textContent = "Aguardando aprovação...";
+  modalBody.textContent = `Pedido enviado para "${gameName}". Assim que o anfitrião aceitar, você entra automaticamente.`;
+  waitModal.classList.remove("hidden");
+}
+
+function showResult(title, body) {
+  setPendingRequest(null);
+  modalSpinner.style.display = "none";
+  closeModalBtn.textContent = "Fechar";
+  modalTitle.textContent = title;
+  modalBody.textContent = body;
+}
+
+async function checkPendingRequest() {
+  const req = pendingRequest;
+  if (!req) return;
+  let data;
+  try {
+    const res = await requestAction(req, "status");
+    data = res.status === 404 ? { status: "expired" } : await res.json();
+  } catch (_) {
+    return; // sem rede agora: a próxima consulta resolve
+  }
+  if (pendingRequest !== req) return;
+
+  if (data.status === "approved") {
+    // A autorização veio em um cookie HttpOnly nesta mesma resposta
+    showResult("Pedido aprovado!", `Abrindo "${req.gameName}"...`);
+    openPlayBtn.href = "/play.html";
+    openPlayBtn.style.display = "inline-flex";
+    setTimeout(() => {
+      location.href = "/play.html";
+    }, 450);
+  } else if (data.status === "rejected") {
+    showResult("Pedido recusado", data.reason || "O anfitrião não pode jogar agora.");
+  } else if (data.status === "expired") {
+    showResult("Pedido expirado", "O anfitrião não respondeu a tempo. Você pode pedir de novo.");
+  } else if (data.status === "ended") {
+    showResult("Sessão encerrada", "Esta partida já terminou. Você pode pedir de novo.");
+  }
+}
 
 function setHostStatus(status, activeGame) {
   hostStatusBadge.className = "badge " + (status === "busy" ? "busy" : "ok");
@@ -85,12 +153,8 @@ async function requestToPlay(gameId, gameName) {
       alert(data.error || "Não foi possível enviar o pedido.");
       return;
     }
-    pendingRequestId = data.request.id;
-    modalSpinner.style.display = "block";
-    openPlayBtn.style.display = "none";
-    modalTitle.textContent = "Aguardando aprovação...";
-    modalBody.textContent = `Pedido enviado para "${gameName}". Assim que o anfitrião aceitar, você entra automaticamente.`;
-    waitModal.classList.remove("hidden");
+    setPendingRequest({ id: data.request.id, secret: data.secret, gameName });
+    showWaiting(gameName);
   } catch (err) {
     alert("Erro de conexão com o anfitrião.");
   }
@@ -106,23 +170,13 @@ function connectLobbyWs() {
       if (msg.type === "status_changed") {
         setHostStatus(msg.status, msg.active_game);
         setVigemStatus(msg.vigem_ready);
-      } else if (msg.type === "request_approved" && msg.request_id === pendingRequestId) {
-        modalSpinner.style.display = "none";
-        modalTitle.textContent = "Pedido aprovado!";
-        modalBody.textContent = `Abrindo "${msg.game_name}" em tela cheia...`;
-        openPlayBtn.href = msg.play_url;
-        openPlayBtn.style.display = "inline-flex";
-        setTimeout(() => {
-          location.href = msg.play_url;
-        }, 450);
-      } else if (msg.type === "request_rejected" && msg.request_id === pendingRequestId) {
-        modalSpinner.style.display = "none";
-        modalTitle.textContent = "Pedido recusado";
-        modalBody.textContent = msg.reason || "O anfitrião não pode jogar agora.";
-        pendingRequestId = null;
+      } else if (msg.type === "request_updated" && msg.request_id === pendingRequest?.id) {
+        checkPendingRequest();
       }
     } catch (_) {}
   };
+
+  ws.onopen = checkPendingRequest;
 
   ws.onclose = () => {
     setTimeout(connectLobbyWs, 2500);
@@ -155,6 +209,14 @@ async function init() {
     gamesGrid.innerHTML = `<p class="muted">Erro ao carregar jogos.</p>`;
   }
 
+  try {
+    const saved = JSON.parse(sessionStorage.getItem("deixajogar_request"));
+    if (saved?.id && saved.secret) {
+      setPendingRequest(saved);
+      showWaiting(saved.gameName);
+    }
+  } catch (_) {}
+
   connectLobbyWs();
 }
 
@@ -162,6 +224,12 @@ quickPlayBtn.addEventListener("click", () => {
   requestToPlay("current_screen", "Tela Atual (Co-op / Controle 2)");
 });
 searchInput.addEventListener("input", renderGames);
-closeModalBtn.addEventListener("click", () => waitModal.classList.add("hidden"));
+closeModalBtn.addEventListener("click", () => {
+  waitModal.classList.add("hidden");
+  if (pendingRequest) {
+    requestAction(pendingRequest, "cancel").catch(() => {});
+    setPendingRequest(null);
+  }
+});
 
 init();

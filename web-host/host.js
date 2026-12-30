@@ -141,6 +141,9 @@ function renderState(pending, activeSession, vigemReady) {
   }
 }
 
+const NEUTRAL_PACKET = { buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
+let vizTimer = null;
+
 function renderGamepadViz(pkt) {
   ltBar.style.width = `${Math.round((pkt.lt / 255) * 100)}%`;
   rtBar.style.width = `${Math.round((pkt.rt / 255) * 100)}%`;
@@ -182,6 +185,9 @@ function connectHostWs() {
         playAlertTone();
       } else if (msg.type === "gamepad_state") {
         renderGamepadViz(msg.packet);
+        // O servidor solta o controle quando os pacotes param; o painel acompanha
+        clearTimeout(vizTimer);
+        vizTimer = setTimeout(() => renderGamepadViz(NEUTRAL_PACKET), 400);
       }
     } catch (_) {}
   };

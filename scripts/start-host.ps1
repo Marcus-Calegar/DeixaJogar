@@ -32,14 +32,24 @@ $releaseExe = Join-Path $projectRoot 'target\release\deixajogar.exe'
 
 Start-Job -ScriptBlock {
     param($p)
-    Start-Sleep -Seconds 2
-    Start-Process "http://127.0.0.1:$p/host.html"
+    # Abre o painel quando o servidor responder (a compilação pode demorar)
+    for ($i = 0; $i -lt 600; $i++) {
+        try {
+            Invoke-WebRequest "http://127.0.0.1:$p/api/me" -UseBasicParsing -TimeoutSec 2 | Out-Null
+            Start-Process "http://127.0.0.1:$p/host.html"
+            break
+        } catch { Start-Sleep -Milliseconds 500 }
+    }
 } -ArgumentList $port | Out-Null
 
-if (Test-Path $releaseExe) {
-    Write-Host "Iniciando DeixaJogar (release): $releaseExe" -ForegroundColor Cyan
+# Com o Rust instalado, passa sempre pelo cargo: ele so recompila se o codigo mudou e evita
+# rodar um executavel antigo sem as correcoes baixadas.
+if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    Write-Host "Iniciando DeixaJogar (release, compilando se necessario)..." -ForegroundColor Cyan
+    cargo run --release --locked
+} elseif (Test-Path $releaseExe) {
+    Write-Host "Cargo nao encontrado; usando o executavel existente: $releaseExe" -ForegroundColor Yellow
     & $releaseExe
 } else {
-    Write-Host "Binario release nao encontrado; compilando e executando via cargo run..." -ForegroundColor Yellow
-    cargo run --release
+    throw "Instale o Rust (https://rustup.rs) para compilar o DeixaJogar."
 }
