@@ -128,7 +128,26 @@ cargo build && cd tests/e2e && npm install && npx playwright install chromium &&
 
 ---
 
+## Latência
+
+O jogo roda no PC do anfitrião e o vídeo vai direto para o amigo, então o objetivo é não somar atraso no caminho:
+
+- cada quadro é exibido assim que chega (extensão WebRTC `playout-delay` em zero);
+- o encoder trabalha sem fila, sem quadros B e com picos de bitrate limitados;
+- o controle é lido 250 vezes por segundo e cada mudança é repetida, para uma perda na rede não custar tempo;
+- a página do jogo não tem 3D, animação ou desfoque enquanto o vídeo roda.
+
+O player mostra a latência de rede e navegador ao vivo. Para medir o atraso que o app adiciona, da captura até a exibição (Linux/WSL):
+
+```bash
+cargo build --release && DEIXAJOGAR_BIN=target/release/deixajogar node tests/e2e/latency.mjs
+```
+
+---
+
 ## Segurança e privacidade
+
+- As capas dos jogos Steam são carregadas pelo navegador direto da CDN da Steam. Todo o resto do site é servido pelo seu PC.
 
 - Rotas administrativas (`/host`, `/host.html`, `/host.js`, `/api/host/*`, `/ws/host`) aceitam **somente** conexões diretas em `127.0.0.1` / `::1` **sem** cabeçalhos de proxy (`Tailscale-User-Login`, `Tailscale-User-Name`, `X-Forwarded-For`, `Forwarded`). Qualquer acesso vindo pelo Tailscale recebe `403 Forbidden`.
 - O servidor recusa comandos e WebSockets vindos de outros sites (`Origin`) e endereços desconhecidos (`Host`).

@@ -52,7 +52,7 @@ function renderVigem(ready) {
       <strong>Driver ainda não instalado.</strong> Vídeo, lobby e telemetria já funcionam, mas para o Windows reconhecer como controle Xbox 360 real instale o ViGEmBus:
       <div class="code-row">
         <code id="vigemCmdCode">winget install Nefarius.ViGEmBus</code>
-        <button class="btn btn-secondary" id="copyVigemBtn" style="padding:8px 12px; font-size:12px;">Copiar</button>
+        <button class="btn btn-secondary btn-sm" id="copyVigemBtn">Copiar</button>
       </div>
       <div style="margin-top:8px;">
         Ou baixe em <a href="https://github.com/nefarius/ViGEmBus/releases" target="_blank" rel="noreferrer">github.com/nefarius/ViGEmBus/releases</a> e reinicie o DeixaJogar.
@@ -77,7 +77,7 @@ function renderState(pending, activeSession, vigemReady) {
             <div class="muted">${escapeHtml(activeSession.game_name)}</div>
           </div>
           <span class="badge ${activeSession.connected ? "ok" : "busy"}">
-            <span class="dot"></span> ${activeSession.connected ? "Transmitindo WebRTC" : "Aguardando abrir player"}
+            <span class="dot"></span> ${activeSession.connected ? "Jogando" : "Esperando conectar"}
           </span>
         </div>
       </div>
@@ -145,6 +145,7 @@ const NEUTRAL_PACKET = { buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
 let vizTimer = null;
 
 function renderGamepadViz(pkt) {
+  window.monitor3d?.apply(pkt);
   ltBar.style.width = `${Math.round((pkt.lt / 255) * 100)}%`;
   rtBar.style.width = `${Math.round((pkt.rt / 255) * 100)}%`;
 

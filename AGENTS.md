@@ -34,7 +34,8 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
 | `web/index.html` + `web/lobby.js` | Página do lobby (convidado) | Textos, filtros, visual dos cards de jogos, fluxo de espera |
 | `web/play.html` + `web/player.js` | Player WebRTC (estilo YouTube) | Controles na tela, overlay, métricas, reconexão |
 | `web-host/host.html` + `web-host/host.js` | Painel do Anfitrião (somente local) | Alerta sonoro, controles de sessão, visualizador do Controle 2 |
-| `web/styles.css` | Tema escuro e layout responsivo (`100dvh`) | Cores, tipografia, responsividade mobile |
+| `web/scene.js` | Cena 3D do lobby e controle 3D do painel (three.js em `web/vendor/`) | Modelos, luz, câmera, minijogo da TV |
+| `web/styles.css` | Visual das três páginas e layout responsivo (`100dvh`) | Cores, tipografia, responsividade mobile |
 | `src/api_tests.rs` + `tests/e2e/` | Testes das rotas e ponta a ponta (servidor real + Chromium) | Novo cenário para cada defeito corrigido |
 | `scripts/start-host.ps1` | Script de execução local (lê `.env`) | Automação de inicialização no Windows |
 | `.env.example` | Modelo de variáveis de ambiente | Documentar toda nova env var adicionada em `src/config.rs` |
@@ -62,10 +63,12 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
    - **`webrtc 0.17`:** não atualizar às cegas para `0.21+` (API Sans-I/O incompatível). Mantenha sanitização de `sdpMid: ""`, filtro `NetworkType::Udp4` + `is_usable_ice_ipv4` e `gathering_complete_promise()` na `SDP Answer`.
    - **Gamepad W3C → XInput:** na Web Gamepad API, eixo Y `-1.0` é **cima**; no XInput, `thumb_ly/ry` positivo é **cima** (mantenha a inversão em `src/gamepad.rs`).
    - **Mobile CSS:** preserve `height: 100dvh` e os botões de recuperação no overlay de `/play.html` para que o usuário nunca fique preso no celular.
+   - **Latência é o objetivo do projeto:** nada de 3D, animação ou desfoque em `/play.html` com o vídeo rodando. No painel, o 3D só desenha quando o controle muda (ele usa a GPU do jogo). Meça antes e depois com `node tests/e2e/latency.mjs`.
+   - **Exibição imediata:** mantenha a extensão `playout-delay` (`src/capture.rs` e `src/rtc.rs`) e a leitura do controle a cada 4 ms em `web/player.js`.
    - **Reinício do FFmpeg:** passe todo RTP por `RtpContinuity`. Sem numeração contínua o navegador congela a imagem por dezenas de segundos.
    - **Conexão x sessão:** cada WebSocket tem um id. Só a conexão corrente mexe no controle ou na sessão; uma queda mantém a autorização por `DEIXAJOGAR_RECONNECT_SECS`.
    - **Controle:** os pacotes levam `seq` e o servidor solta tudo após 300 ms de silêncio. Mantenha o envio periódico em `web/player.js`.
-   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/play.html` e `web-host/host.html`.
+   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/scene.js`, `web/play.html` e `web-host/host.html`.
 5. **Atualização contínua:**
    - Sempre que adicionar variável de ambiente, atualize `.env.example` e `README.md`.
    - Sempre que resolver uma falha conhecida ou concluir uma etapa, atualize **`ROADMAP.md`**.

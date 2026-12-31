@@ -39,17 +39,24 @@ function requestAction(req, action) {
   });
 }
 
+function setMode(mode) {
+  document.body.dataset.mode = mode; // a cena lê isto se terminar de carregar depois
+  window.stage3d?.setMode(mode);
+}
+
 function showWaiting(gameName) {
-  modalSpinner.style.display = "block";
+  setMode("waiting");
+  modalSpinner.style.display = "";
   openPlayBtn.style.display = "none";
   closeModalBtn.textContent = "Cancelar pedido";
   modalTitle.textContent = "Aguardando aprovação...";
   modalBody.textContent = `Pedido enviado para "${gameName}". Assim que o anfitrião aceitar, você entra automaticamente.`;
-  waitModal.classList.remove("hidden");
+  waitModal.classList.remove("hidden", "leaving");
 }
 
 function showResult(title, body) {
   setPendingRequest(null);
+  setMode("idle");
   modalSpinner.style.display = "none";
   closeModalBtn.textContent = "Fechar";
   modalTitle.textContent = title;
@@ -73,9 +80,11 @@ async function checkPendingRequest() {
     showResult("Pedido aprovado!", `Abrindo "${req.gameName}"...`);
     openPlayBtn.href = "/play.html";
     openPlayBtn.style.display = "inline-flex";
+    setMode("launch"); // a câmera mergulha na TV
+    waitModal.classList.add("leaving");
     setTimeout(() => {
       location.href = "/play.html";
-    }, 450);
+    }, 750);
   } else if (data.status === "rejected") {
     showResult("Pedido recusado", data.reason || "O anfitrião não pode jogar agora.");
   } else if (data.status === "expired") {
@@ -97,7 +106,7 @@ function setVigemStatus(ready) {
   vigemBadge.className = "badge " + (ready ? "ok" : "busy");
   vigemBadge.innerHTML = ready
     ? `<span class="dot"></span> Controle 2 pronto`
-    : `<span class="dot"></span> Controle 2 (telemetria)`;
+    : `<span class="dot"></span> Controle 2 sem driver`;
 }
 
 function escapeHtml(str) {
@@ -116,21 +125,66 @@ function renderGames() {
   }
 
   gamesGrid.innerHTML = "";
-  for (const game of filtered) {
-    const card = document.createElement("div");
-    card.className = "game-card" + (game.id === "current_screen" ? " featured" : "");
-    const sourceLabel =
-      game.source === "screen" ? "Co-op Imediato" : game.source === "steam" ? "Steam" : "Personalizado";
-    card.innerHTML = `
-      <div>
-        <div class="game-source">${escapeHtml(sourceLabel)}</div>
-        <div class="game-title">${escapeHtml(game.name)}</div>
-      </div>
-      <button class="btn" data-game-id="${escapeHtml(game.id)}">Solicitar</button>
-    `;
-    card.querySelector("button").addEventListener("click", () => requestToPlay(game.id, game.name));
-    gamesGrid.appendChild(card);
-  }
+  filtered.forEach((game, i) => gamesGrid.appendChild(createGameCard(game, i)));
+}
+
+function createGameCard(game, index) {
+  const isScreen = game.id === "current_screen";
+  const card = document.createElement("article");
+  card.className = `game-card tone-${hash(game.id) % 5}${isScreen ? " featured" : ""}`;
+  card.style.setProperty("--i", Math.min(index, 14));
+  const label = isScreen ? "Agora na tela" : game.source === "steam" ? "Steam" : "Do anfitrião";
+  const title = isScreen ? "O que já está aberto" : game.name;
+  card.innerHTML = `
+    <div class="cover">
+      <div class="shape" aria-hidden="true"></div>
+      <h3>${escapeHtml(title)}</h3>
+    </div>
+    <div class="card-foot">
+      <span>${escapeHtml(label)}</span>
+      <button class="btn btn-sm" data-game-id="${escapeHtml(game.id)}" aria-label="Pedir para jogar ${escapeHtml(title)}">Pedir</button>
+    </div>
+  `;
+  addSteamCover(card, game);
+  addTilt(card);
+  card.querySelector("button").addEventListener("click", () => requestToPlay(game.id, game.name));
+  return card;
+}
+
+function hash(text) {
+  let h = 0;
+  for (const c of text) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h;
+}
+
+// Capa oficial da loja; se não existir ou não houver internet, fica a capa desenhada em CSS
+function addSteamCover(card, game) {
+  const appId = /^steam_(\d+)$/.exec(game.id)?.[1];
+  if (!appId) return;
+  const img = new Image();
+  img.alt = "";
+  img.loading = "lazy";
+  img.referrerPolicy = "no-referrer";
+  img.onload = () => card.classList.add("has-cover");
+  img.onerror = () => img.remove();
+  img.src = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900.jpg`;
+  card.querySelector(".cover").prepend(img);
+}
+
+function addTilt(card) {
+  if (!matchMedia("(hover: hover) and (prefers-reduced-motion: no-preference)").matches) return;
+  card.addEventListener("pointermove", (e) => {
+    const box = card.getBoundingClientRect();
+    const x = (e.clientX - box.left) / box.width;
+    const y = (e.clientY - box.top) / box.height;
+    card.style.setProperty("--ry", `${(x - 0.5) * 26}deg`);
+    card.style.setProperty("--rx", `${(0.5 - y) * 20}deg`);
+    card.style.setProperty("--gx", `${x * 100}%`);
+    card.style.setProperty("--gy", `${y * 100}%`);
+  });
+  card.addEventListener("pointerleave", () => {
+    for (const p of ["--rx", "--ry"]) card.style.removeProperty(p);
+  });
 }
 
 async function requestToPlay(gameId, gameName) {
@@ -194,7 +248,7 @@ async function init() {
     }
     if (me.tailscale_user && me.name) {
       guestNameInput.value = me.name;
-      identityHint.textContent = `Identificado automaticamente via Tailscale (${me.name}).`;
+      identityHint.textContent = "Reconhecemos você pelo Tailscale. Pode trocar o nome se quiser.";
     } else {
       const saved = localStorage.getItem("deixajogar_guest_name");
       if (saved) guestNameInput.value = saved;
@@ -221,10 +275,14 @@ async function init() {
 }
 
 quickPlayBtn.addEventListener("click", () => {
-  requestToPlay("current_screen", "Tela Atual (Co-op / Controle 2)");
+  requestToPlay("current_screen", "Tela atual");
 });
-searchInput.addEventListener("input", renderGames);
+searchInput.addEventListener("input", () => {
+  gamesGrid.classList.add("settled"); // a entrada animada é só na primeira vez
+  renderGames();
+});
 closeModalBtn.addEventListener("click", () => {
+  setMode("idle");
   waitModal.classList.add("hidden");
   if (pendingRequest) {
     requestAction(pendingRequest, "cancel").catch(() => {});

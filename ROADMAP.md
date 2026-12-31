@@ -18,6 +18,8 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 
 - [x] Autorização individual por pedido (cookie `HttpOnly`), validação de `Host`/`Origin`, expiração e cancelamento de pedidos.
 - [x] Controle neutralizado após 300 ms sem pacotes e descarte de pacotes fora de ordem.
+- [x] Baixa latência medida: `playout-delay` zero, encoder sem fila, controle lido a 250 Hz com repetição e medidor em `tests/e2e/latency.mjs`.
+- [x] Visual novo: lobby 3D com controle interativo e TV com minijogo, painel com Controle 2 em 3D e player sem nada que dispute a GPU com o vídeo.
 - [x] CI no Windows (clippy + testes) e testes ponta a ponta no Chromium com vídeo sintético.
 
 ---

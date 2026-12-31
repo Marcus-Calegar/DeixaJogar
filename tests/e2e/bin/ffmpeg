@@ -14,4 +14,22 @@ for a in "$@"; do
   esac
   args+=("$a")
 done
+# Medidor de latência: a "tela" é um relógio gerado quadro a quadro
+if [ -n "$E2E_CLOCK" ]; then
+  clock=()
+  for a in "${args[@]}"; do
+    case "$a" in
+      lavfi|-re) ;;
+      testsrc2=*) clock+=(-f rawvideo -probesize 32 -analyzeduration 0 -pix_fmt yuv420p -s 1280x720 -r "$E2E_CLOCK" -i -) ;;
+      -i) ;;
+      *) clock+=("$a") ;;
+    esac
+  done
+  # sobra um "-f" solto de "-f lavfi", sempre antes da entrada
+  out=(); for ((k = 0; k < ${#clock[@]}; k++)); do
+    [ "${clock[k]}" = -f ] && [ "${clock[k+1]}" = -f ] && continue
+    out+=("${clock[k]}")
+  done
+  exec "$E2E_REAL_FFMPEG" "${out[@]}" < <(exec python3 "$(dirname "$0")/clock.py" "$E2E_CLOCK")
+fi
 exec "$E2E_REAL_FFMPEG" "${args[@]}"

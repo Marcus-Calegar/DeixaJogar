@@ -1,132 +1,10 @@
 // Testes ponta a ponta: servidor real + Chromium + vídeo sintético (Linux, com ffmpeg instalado).
 // Uso: cargo build && node tests/e2e/run.mjs [filtro]
-import { execSync, spawn } from "node:child_process";
+import { execSync } from "node:child_process";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { rmSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-
-const { chromium } = createRequire(import.meta.url)("playwright");
-const here = dirname(fileURLToPath(import.meta.url));
-const root = resolve(here, "../..");
-const target = process.env.CARGO_TARGET_DIR || join(root, "target");
-const binary = process.env.DEIXAJOGAR_BIN || join(target, "debug/deixajogar");
-const realFfmpeg = execSync("command -v ffmpeg", { shell: "/bin/bash" }).toString().trim();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function until(what, fn, ms = 10000) {
-  const start = Date.now();
-  let last;
-  while (Date.now() - start < ms) {
-    try {
-      last = await fn();
-      if (last) return Date.now() - start;
-    } catch (e) {
-      last = e.message;
-    }
-    await sleep(100);
-  }
-  throw new Error(`esperou ${ms} ms por: ${what} (último: ${JSON.stringify(last)})`);
-}
-
-class Host {
-  static async start(browser, port, env = {}) {
-    const h = new Host();
-    h.browser = browser;
-    h.url = `http://127.0.0.1:${port}`;
-    h.dir = mkdtempSync(join(tmpdir(), "deixajogar-e2e-"));
-    h.failFlag = join(h.dir, "fail");
-    h.log = "";
-    h.proc = spawn(binary, {
-      cwd: root,
-      env: {
-        ...process.env,
-        PATH: `${join(here, "bin")}:${process.env.PATH}`,
-        E2E_REAL_FFMPEG: realFfmpeg,
-        E2E_FAIL_FLAG: h.failFlag,
-        DEIXAJOGAR_PORT: String(port),
-        DEIXAJOGAR_VIDEO_FPS: "30",
-        NO_COLOR: "1",
-        ...env,
-      },
-    });
-    for (const s of [h.proc.stdout, h.proc.stderr]) s.on("data", (d) => (h.log += d));
-    await until("servidor no ar", async () => (await fetch(`${h.url}/api/me`)).ok);
-    return h;
-  }
-  async stop() {
-    if (this.proc.exitCode === null) {
-      const exited = new Promise((r) => this.proc.once("exit", r));
-      this.proc.kill("SIGINT");
-      if ((await Promise.race([exited, sleep(5000)])) === undefined) {
-        execSync(`pkill -9 -P ${this.proc.pid} || true`);
-        this.proc.kill("SIGKILL");
-      }
-    }
-    rmSync(this.dir, { recursive: true, force: true });
-  }
-  async context(options = {}) {
-    return this.browser.newContext(options);
-  }
-  async post(path, body = {}) {
-    const res = await fetch(this.url + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    return res.json();
-  }
-  async state() {
-    return (await fetch(`${this.url}/api/host/state`)).json();
-  }
-  /** Fluxo real do convidado pelo lobby, com aprovação do anfitrião. */
-  async guest(context, name = "Ana") {
-    const page = await context.newPage();
-    await page.goto(this.url);
-    await page.fill("#guestNameInput", name);
-    await page.click("#quickPlayBtn");
-    await until("pedido na fila", async () =>
-      (await this.state()).pending_requests.some((r) => r.guest_name === name)
-    );
-    // A página precisa ter recebido o segredo do pedido, não só o servidor tê-lo registrado
-    await page.waitForSelector("#waitModal:not(.hidden)");
-    return page;
-  }
-  async approve(name = "Ana") {
-    const req = (await this.state()).pending_requests.find((r) => r.guest_name === name);
-    return this.post(`/api/host/requests/${req.id}/approve`, { launch_game: false });
-  }
-  async play(context) {
-    const page = await this.guest(context);
-    await this.approve();
-    await page.waitForURL("**/play.html");
-    this.videoMs = await until("vídeo", () => watching(page));
-    return page;
-  }
-  killCapture() {
-    execSync(`pkill -9 -P ${this.proc.pid}`);
-  }
-}
-
-const frames = (page) =>
-  page.evaluate(`(async () => {
-    let n = 0;
-    if (pc) (await pc.getStats()).forEach((r) => {
-      if (r.type === "inbound-rtp" && r.kind === "video") n = r.framesDecoded || 0;
-    });
-    return n;
-  })()`);
-const overlay = (page) =>
-  page.evaluate(`overlayMsg.classList.contains("hidden") ? null : overlayTitle.textContent`);
-/** Quadros avançando e nenhum aviso por cima. */
-async function watching(page) {
-  const a = await frames(page);
-  await sleep(400);
-  return (await frames(page)) > a && (await overlay(page)) === null;
-}
+import { Host, chromium, frames, overlay, sleep, until, watching } from "./harness.mjs";
 
 const tests = {
   async "só o convidado aprovado recebe a autorização"(h) {
@@ -243,6 +121,9 @@ const tests = {
     const page = await h.play(await h.context({ viewport: { width: 360, height: 800 } }));
     const panel = await (await h.context()).newPage();
     await panel.goto(`${h.url}/host.html`);
+    // Sem placa de vídeo, compilar o 3D ocupa o painel por alguns segundos
+    await until("painel pronto", () => panel.evaluate("!!window.monitor3d"), 15000);
+    await sleep(500);
     await page.click("#toggleVPadBtn");
 
     const covered = () =>
@@ -264,11 +145,14 @@ const tests = {
     await page.setViewportSize({ width: 740, height: 360 });
     assert.deepEqual(await covered(), [], "740x360");
 
+    const resting = await page.locator(".virtual-pad").boundingBox();
     const hold = async (selector, dx, dy, check) => {
       const b = await page.locator(selector).boundingBox();
       await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
       await page.mouse.down();
       await page.mouse.move(b.x + b.width / 2 + dx, b.y + b.height / 2 + dy);
+      const during = await page.locator(".virtual-pad").boundingBox();
+      assert.deepEqual(during, resting, "o controle não pode pular ao apertar");
       await until(`${selector} no painel`, () => panel.evaluate(check), 3000);
       await page.mouse.up();
     };
@@ -278,6 +162,66 @@ const tests = {
     await until("tudo solto", () =>
       panel.evaluate(`!document.querySelector("[data-viz-bit].active") && rtBar.style.width === "0%"`)
     );
+  },
+
+  async "durante o jogo nada disputa a GPU nem segura quadros"(h) {
+    // Com animações permitidas, como em um navegador comum
+    const context = await h.context({ reducedMotion: "no-preference" });
+    const page = await h.guest(context);
+    await h.approve();
+    const requested = [];
+    page.on("request", (r) => requested.push(r.url()));
+    await page.waitForURL("**/play.html");
+    await until("vídeo", () => watching(page));
+    assert.ok(!requested.some((u) => /scene|three/.test(u)), "3D carregado no player");
+    assert.equal(await page.evaluate(`document.querySelectorAll("canvas").length`), 0);
+    const running = () => page.evaluate(`document.getAnimations().filter((a) => a.playState === "running").length`);
+    await until("animações paradas", async () => (await running()) === 0, 2000);
+    const sdp = await page.evaluate("pc.remoteDescription.sdp");
+    assert.match(sdp, /playout-delay/, "exibição imediata não foi negociada");
+
+    // Uma mudança no controle sai logo e é repetida, sem esperar o próximo envio periódico
+    const sent = await page.evaluate(async () => {
+      const times = [];
+      const send = dc.send.bind(dc);
+      dc.send = (d) => {
+        if (JSON.parse(d).buttons === 1) times.push(performance.now());
+        send(d);
+      };
+      const start = performance.now();
+      document.querySelector('[data-bit="1"]').dispatchEvent(new PointerEvent("pointerdown"));
+      await new Promise((r) => setTimeout(r, 200));
+      return times.map((t) => t - start);
+    });
+    assert.ok(sent[0] < 5, `toque levou ${sent[0]} ms para sair`);
+    assert.ok(sent.filter((t) => t < 45).length >= 3, `sem repetição rápida: ${sent}`);
+  },
+
+  async "lobby em 3D carrega e o painel só desenha quando precisa"(h) {
+    const context = await h.context({ reducedMotion: "no-preference" });
+    const errors = [];
+    const lobby = await context.newPage();
+    lobby.on("pageerror", (e) => errors.push(e.message));
+    await lobby.goto(h.url);
+    await until("cena 3D", () => lobby.evaluate(`document.body.classList.contains("has-3d")`), 15000);
+    await lobby.close();
+
+    const panel = await context.newPage();
+    panel.on("pageerror", (e) => errors.push(e.message));
+    await panel.addInitScript(() => {
+      window.draws = 0;
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (f) => (window.draws++, raf(f));
+    });
+    await panel.goto(`${h.url}/host.html`);
+    await until("controle 3D", () => panel.evaluate("!!window.monitor3d && draws > 0"), 15000);
+    await sleep(1000);
+    await panel.evaluate("draws = 0");
+    await sleep(1000);
+    assert.equal(await panel.evaluate("draws"), 0, "painel parado não pode gastar GPU do jogo");
+    await panel.evaluate(`monitor3d.apply({ buttons: 1, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 })`);
+    await until("desenha ao receber comando", () => panel.evaluate("draws > 0"), 2000);
+    assert.deepEqual(errors, []);
   },
 
   async "tela maior que 1080p é reduzida"(h) {
@@ -326,7 +270,6 @@ const environments = {
   "tela maior que 1080p é reduzida": { E2E_SCREEN: "2560x1440" },
 };
 
-assert.ok(existsSync(binary), `compile antes: cargo build (não achei ${binary})`);
 const queue = Object.entries(tests).filter(([name]) => name.includes(process.argv[2] ?? ""));
 const browser = await chromium.launch();
 let port = 18100 + (process.pid % 1000) * 20;

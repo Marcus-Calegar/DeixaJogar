@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="theme-color" content="#0b0d22" />
   <title>DeixaJogar — Jogando</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body class="player-body">
@@ -11,9 +13,11 @@
     <video id="remoteVideo" autoplay playsinline muted></video>
     <div id="overlayMsg" class="player-overlay-msg">
       <div>
-        <div class="spinner" id="overlaySpinner"></div>
-        <h2 id="overlayTitle" style="margin-bottom:6px;">Conectando ao PC do anfitrião...</h2>
-        <p id="overlayBody" class="muted">Estabelecendo vídeo em tempo real via WebRTC.</p>
+        <div class="loader3d" id="overlaySpinner" aria-hidden="true">
+          <div class="loader-cube"><i>A</i><i>B</i><i>X</i><i>Y</i><i>▲</i><i>▼</i></div>
+        </div>
+        <h2 id="overlayTitle" aria-live="polite">Conectando ao PC do anfitrião...</h2>
+        <p id="overlayBody" class="muted">Preparando o vídeo em tempo real.</p>
         <p id="overlayDetail" class="overlay-detail"></p>
         <div class="overlay-actions">
           <button id="playNowBtn" class="btn btn-success" style="display:none;">Tocar Vídeo</button>
@@ -55,13 +59,13 @@
           <div class="vpad-stick" data-stick="r" aria-label="Analógico direito"><div class="vpad-knob"></div></div>
           <div class="vpad-cluster">
             <button class="vpad-btn vpad-small" data-bit="128">STR</button>
-            <button class="vpad-btn" data-bit="8" style="color:#facc15;">Y</button>
+            <button class="vpad-btn key-y" data-bit="8">Y</button>
             <button class="vpad-btn vpad-small" data-bit="512">R3</button>
-            <button class="vpad-btn" data-bit="4" style="color:#60a5fa;">X</button>
+            <button class="vpad-btn key-x" data-bit="4">X</button>
             <div></div>
-            <button class="vpad-btn" data-bit="2" style="color:#f87171;">B</button>
+            <button class="vpad-btn key-b" data-bit="2">B</button>
             <div></div>
-            <button class="vpad-btn" data-bit="1" style="color:#4ade80;">A</button>
+            <button class="vpad-btn key-a" data-bit="1">A</button>
             <div></div>
           </div>
         </div>
@@ -71,15 +75,15 @@
 
   <footer class="player-bar">
     <div class="player-stats">
-      <span id="rtcBadge" class="badge"><span class="dot"></span> WebRTC</span>
+      <span id="rtcBadge" class="badge"><span class="dot"></span> Conectando</span>
       <span id="gamepadBadge" class="badge"><span class="dot"></span> Nenhum controle</span>
-      <span id="metricsText">Ping: -- ms · FPS: --</span>
+      <span id="metricsText">Latência: -- ms · FPS: --</span>
       <span id="encoderText" class="muted"></span>
     </div>
     <div class="player-controls">
-      <button id="toggleVPadBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Controle na Tela</button>
-      <button id="fullscreenBtn" class="btn btn-secondary" style="padding:8px 12px; font-size:13px;">Tela Cheia</button>
-      <a id="leaveBtn" href="/" class="btn btn-danger" style="padding:8px 12px; font-size:13px;">Sair</a>
+      <button id="toggleVPadBtn" class="btn btn-secondary btn-sm">Controle na Tela</button>
+      <button id="fullscreenBtn" class="btn btn-secondary btn-sm">Tela Cheia</button>
+      <a id="leaveBtn" href="/" class="btn btn-danger btn-sm">Sair</a>
     </div>
   </footer>
 

@@ -22,11 +22,14 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocal;
+
+/// Extensão que controla quanto o navegador segura cada quadro antes de exibir.
+const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
 const H264_PROFILES: &[(&str, u8)] = &[
     (
@@ -113,6 +116,16 @@ pub fn build_webrtc_api() -> Result<API, String> {
             )
             .map_err(|e| format!("Falha ao registrar codec H.264 ({fmtp}): {e}"))?;
     }
+
+    media_engine
+        .register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: PLAYOUT_DELAY_URI.to_owned(),
+            },
+            RTPCodecType::Video,
+            None,
+        )
+        .map_err(|e| format!("Falha ao registrar playout-delay: {e}"))?;
 
     let mut setting_engine = SettingEngine::default();
     setting_engine.set_network_types(vec![NetworkType::Udp4]);

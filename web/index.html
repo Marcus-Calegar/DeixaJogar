@@ -2,70 +2,82 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#2438e8" />
   <title>DeixaJogar — Lobby</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="preload" href="/vendor/unbounded.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="prefetch" href="/player.js" />
 </head>
-<body>
+<body class="lobby-body">
+  <canvas id="stage" class="stage" aria-hidden="true"></canvas>
+
   <div class="container">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-logo">DJ</div>
-        <div>
-          <h1>DeixaJogar</h1>
-          <p>Co-op local remoto direto no navegador</p>
-        </div>
-      </div>
+      <a class="brand" href="/"><img src="/icon.svg" alt="" width="44" height="44" /> DeixaJogar</a>
       <div class="badges">
         <span id="hostStatusBadge" class="badge"><span class="dot"></span> Conectando...</span>
         <span id="vigemBadge" class="badge"><span class="dot"></span> Controle 2</span>
-        <a id="hostLink" href="/host.html" class="btn btn-secondary" style="display:none; padding:7px 14px; font-size:13px;">Painel do Anfitrião</a>
+        <a id="hostLink" href="/host.html" class="btn btn-secondary btn-sm" style="display:none;">Painel do anfitrião</a>
       </div>
     </header>
 
-    <section class="card hero">
-      <div>
-        <h2>Quer entrar como Controle 2?</h2>
-        <p>
-          Escolha um jogo abaixo ou peça para entrar na tela que já está aberta.
-          Assim que o anfitrião aceitar, o jogo abre aqui no navegador em tela cheia.
-        </p>
-        <div style="margin-top:18px; display:flex; gap:12px; flex-wrap:wrap;">
-          <button id="quickPlayBtn" class="btn btn-lg">Quero Jogar Agora (Tela Atual)</button>
-        </div>
-      </div>
+    <section class="hero">
+      <h1>Deixa eu<br />jogar também!</h1>
+      <p class="lead">
+        O jogo roda no PC do seu amigo. Você entra como Controle 2, direto do navegador, sem instalar nada.
+      </p>
 
-      <div class="identity-box">
-        <label class="field-label" for="guestNameInput">Seu nome</label>
-        <input id="guestNameInput" type="text" maxlength="60" placeholder="Ex.: João" />
-        <p id="identityHint" class="muted">Identificação automática quando acessado via Tailscale.</p>
+      <div class="name-tag">
+        <label for="guestNameInput">Seu nome</label>
+        <input id="guestNameInput" type="text" maxlength="60" placeholder="Ex.: João" autocomplete="nickname" />
       </div>
+      <button id="quickPlayBtn" class="btn btn-play">Entrar na partida</button>
+      <p id="identityHint" class="hint">Seu amigo recebe o pedido e decide na hora.</p>
+      <p id="padHint" class="hint pad-hint">Tem um controle? Conecte e aperte um botão: ele já mexe aqui na tela.</p>
     </section>
 
-    <section class="card">
+    <section class="games" aria-labelledby="gamesTitle">
       <div class="section-header">
-        <h3>Jogos disponíveis</h3>
-        <input id="searchInput" type="search" placeholder="Filtrar jogos..." style="max-width:260px;" />
+        <h2 id="gamesTitle">Ou escolha um jogo</h2>
+        <input id="searchInput" type="search" placeholder="Buscar jogo" aria-label="Buscar jogo" />
       </div>
       <div id="gamesGrid" class="games-grid"></div>
     </section>
   </div>
 
-  <!-- Modal de espera -->
+  <!-- Espera pela aprovação: a cena 3D continua visível atrás -->
   <div id="waitModal" class="modal-backdrop hidden">
-    <div class="modal">
-      <div id="modalSpinner" class="spinner"></div>
-      <h3 id="modalTitle" style="margin-bottom:8px;">Aguardando aprovação...</h3>
-      <p id="modalBody" class="muted" style="margin-bottom:20px;">
-        O pedido foi enviado para o anfitrião. Não feche esta aba.
-      </p>
-      <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
-        <a id="openPlayBtn" href="#" class="btn btn-success" style="display:none;">Abrir Jogo</a>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div id="modalSpinner" class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <h2 id="modalTitle" aria-live="polite">Aguardando aprovação...</h2>
+      <p id="modalBody">O pedido foi enviado para o anfitrião. Não feche esta aba.</p>
+      <div class="modal-actions">
+        <a id="openPlayBtn" href="#" class="btn btn-success" style="display:none;">Abrir jogo</a>
         <button id="closeModalBtn" class="btn btn-secondary">Fechar</button>
       </div>
     </div>
   </div>
 
   <script src="/lobby.js"></script>
+  <script type="module">
+    // O lobby funciona inteiro sem 3D: se o WebGL faltar, fica só o fundo colorido
+    try {
+      const { startLobby } = await import("/scene.js");
+      const hint = document.getElementById("padHint");
+      const text = hint.textContent;
+      window.stage3d = startLobby(document.getElementById("stage"), {
+        onPad(connected) {
+          hint.textContent = connected ? "Controle reconhecido! Você está no Pong da TV, use o analógico." : text;
+          hint.classList.toggle("on", connected);
+        },
+      });
+      window.stage3d.setMode(document.body.dataset.mode || "idle");
+      document.body.classList.add("has-3d");
+    } catch (err) {
+      console.warn("Cena 3D indisponível:", err);
+    }
+  </script>
 </body>
 </html>

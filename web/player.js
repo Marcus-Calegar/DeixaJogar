@@ -23,16 +23,22 @@ const leaveBtn = document.getElementById("leaveBtn");
 const CONNECT_LIMIT_MS = 15000; // negociar WebRTC
 const FRAME_LIMIT_MS = 8000; // sem quadro novo depois de conectado
 const DISCONNECTED_LIMIT_MS = 4000; // tolerância a oscilação curta antes de refazer a conexão
+const INPUT_POLL_MS = 4; // ler o controle 250x por segundo, sem esperar o próximo quadro da tela
+const INPUT_REPEAT_MS = 8; // logo após uma mudança, repete para uma perda na rede não custar 50 ms
+const INPUT_REPEATS = 3;
+const INPUT_HEARTBEAT_MS = 50;
 const RECONNECT_WINDOW_MS = 30000; // igual ao prazo padrão do servidor
 
 let ws = null;
 let pc = null;
 let dc = null;
-let lastPingMs = null;
+let latency = null; // { rtt, buffer, decode } em ms
+let previousStats = null;
 let lastFps = null;
 let videoResolution = "";
 let lastSentJson = "";
 let lastSentAt = 0;
+let repeatsLeft = 0;
 let packetSeq = 0;
 let sessionEnded = false;
 let needsTap = false;
@@ -80,10 +86,19 @@ function clearTimers() {
 }
 
 function updateMetrics() {
-  const p = lastPingMs !== null ? `${Math.round(lastPingMs)} ms` : "-- ms";
+  // Ida da rede + espera e decodificação no navegador. Não inclui captura e codificação no host.
+  const total = latency ? latency.rtt / 2 + latency.buffer + latency.decode : null;
+  const p = total !== null ? `${Math.max(1, Math.round(total))} ms` : "-- ms";
   const f = lastFps !== null ? `${Math.round(lastFps)}` : "--";
   const res = videoResolution ? ` · ${videoResolution}` : "";
-  metricsText.textContent = `Ping: ${p} · FPS: ${f}${res}`;
+  metricsText.textContent = `Latência: ${p} · FPS: ${f}${res}`;
+  if (latency) {
+    metricsText.title =
+      `Rede (ida e volta): ${latency.rtt.toFixed(1)} ms\n` +
+      `Espera no navegador: ${latency.buffer.toFixed(1)} ms\n` +
+      `Decodificação: ${latency.decode.toFixed(1)} ms`;
+    metricsText.dataset.quality = total < 40 ? "good" : total < 90 ? "fair" : "poor";
+  }
 }
 
 function setRtcBadge(state) {
@@ -92,7 +107,8 @@ function setRtcBadge(state) {
   else if (state === "failed" || state === "closed" || state === "disconnected") cls += " err";
   else cls += " busy";
   rtcBadge.className = cls;
-  rtcBadge.innerHTML = `<span class="dot"></span> ${state}`;
+  const labels = { connected: "Conectado", failed: "Falhou", closed: "Encerrado", disconnected: "Sem conexão" };
+  rtcBadge.innerHTML = `<span class="dot"></span> ${labels[state] || "Conectando"}`;
 }
 
 function normalizeCandidate(raw) {
@@ -146,6 +162,15 @@ function applyDeadzone(val, dz = 0.04) {
   return Math.abs(val) < dz ? 0 : Math.max(-1, Math.min(1, val));
 }
 
+let shownPadState = "";
+function showPadState(state, cls, label) {
+  // Chamada 250x por segundo: só toca na página quando algo muda
+  if (state === shownPadState) return;
+  shownPadState = state;
+  gamepadBadge.className = cls;
+  gamepadBadge.innerHTML = `<span class="dot"></span> ${label}`;
+}
+
 // Mapeamento W3C Standard Gamepad -> bitmask DeixaJogar
 function readGamepadPacket() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -156,14 +181,11 @@ function readGamepadPacket() {
     Object.values(virtualAxes).some(Boolean);
 
   if (gp) {
-    gamepadBadge.className = "badge ok";
-    gamepadBadge.innerHTML = `<span class="dot"></span> Controle conectado`;
+    showPadState("physical", "badge ok", "Controle conectado");
   } else if (usingVirtual) {
-    gamepadBadge.className = "badge ok";
-    gamepadBadge.innerHTML = `<span class="dot"></span> Controle na tela`;
+    showPadState("virtual", "badge ok", "Controle na tela");
   } else {
-    gamepadBadge.className = "badge";
-    gamepadBadge.innerHTML = `<span class="dot"></span> Aperte um botão no controle`;
+    showPadState("none", "badge", "Aperte um botão no controle");
   }
 
   let buttons = virtualButtonsMask;
@@ -216,14 +238,17 @@ function readGamepadPacket() {
   };
 }
 
-function pollGamepadLoop() {
+function sendInput() {
   if (!sessionEnded && dc && dc.readyState === "open") {
     const pkt = readGamepadPacket();
     const json = JSON.stringify(pkt);
     const now = performance.now();
-    // Envia se mudou ou a cada 50 ms. O servidor solta tudo após 300 ms sem pacotes e usa `seq`
+    // Mudança sai na hora, com algumas repetições; parado, um pacote a cada 50 ms. O servidor solta tudo após 300 ms sem pacotes e usa `seq`
     // para descartar os que chegam fora de ordem.
-    if (json !== lastSentJson || now - lastSentAt >= 50) {
+    const changed = json !== lastSentJson;
+    const wait = repeatsLeft > 0 ? INPUT_REPEAT_MS : INPUT_HEARTBEAT_MS;
+    if (changed || now - lastSentAt >= wait) {
+      repeatsLeft = changed ? INPUT_REPEATS : Math.max(0, repeatsLeft - 1);
       packetSeq = (packetSeq + 1) >>> 0;
       try {
         dc.send(JSON.stringify({ seq: packetSeq, ...pkt }));
@@ -232,7 +257,6 @@ function pollGamepadLoop() {
       lastSentAt = now;
     }
   }
-  requestAnimationFrame(pollGamepadLoop);
 }
 
 function updateResolution() {
@@ -341,6 +365,7 @@ function checkFrames(decoded) {
 function startWebRTC() {
   teardown();
   framesDecoded = 0;
+  latency = previousStats = null;
   stalled = false;
   let remoteDescSet = false;
   let pendingCandidates = [];
@@ -348,7 +373,7 @@ function startWebRTC() {
   if (reconnectSince === null) {
     showOverlay(
       "Conectando ao PC do anfitrião...",
-      "Estabelecendo vídeo em tempo real via WebRTC.",
+      "Preparando o vídeo em tempo real.",
       { detail: "Iniciando sinalização..." }
     );
   }
@@ -368,9 +393,9 @@ function startWebRTC() {
     if (event.track.kind === "video") {
       remoteVideo.srcObject = event.streams[0] || new MediaStream([event.track]);
       for (const receiver of pc.getReceivers()) {
-        if (receiver.track.kind === "video" && "playoutDelayHint" in receiver) {
-          receiver.playoutDelayHint = 0;
-        }
+        // Mesmo pedido da extensão playout-delay, para navegadores que não a usam
+        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+        else if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
       }
       tryPlayVideo();
     }
@@ -449,9 +474,6 @@ function startWebRTC() {
         } else {
           pendingCandidates.push(msg.candidate);
         }
-      } else if (msg.type === "pong") {
-        lastPingMs = performance.now() - msg.ts;
-        updateMetrics();
       } else if (msg.type === "encoder_info") {
         encoderText.textContent = `Encoder: ${msg.encoder}`;
       } else if (msg.type === "session_ended") {
@@ -470,12 +492,12 @@ function startWebRTC() {
 
   ws.onclose = () => connectionLost("Sinalização interrompida");
 
-  // Ping RTT a cada 2s
+  // Mantém a sinalização viva através do proxy
   pingTimer = setInterval(() => {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "ping", ts: performance.now() }));
     }
-  }, 2000);
+  }, 5000);
 }
 
 // Estatística de FPS e vigia de vídeo parado
@@ -485,12 +507,31 @@ async function collectStats() {
     const stats = await current.getStats();
     if (current !== pc) return;
     let decoded = 0;
+    let inbound = null;
+    let rtt = 0;
     stats.forEach((report) => {
       if (report.type === "inbound-rtp" && report.kind === "video") {
         decoded = report.framesDecoded || 0;
         lastFps = report.framesPerSecond ?? 0;
+        inbound = report;
+      } else if (report.type === "candidate-pair" && report.nominated && report.state === "succeeded") {
+        rtt = (report.currentRoundTripTime ?? 0) * 1000;
       }
     });
+    if (inbound) {
+      // Contadores são acumulados: a média do último segundo vem da diferença
+      const prev = previousStats?.id === inbound.id ? previousStats : {};
+      const mean = (sum, count) => {
+        const n = (inbound[count] || 0) - (prev[count] || 0);
+        return n > 0 ? (((inbound[sum] || 0) - (prev[sum] || 0)) / n) * 1000 : 0;
+      };
+      latency = {
+        rtt,
+        buffer: mean("jitterBufferDelay", "jitterBufferEmittedCount"),
+        decode: mean("totalDecodeTime", "framesDecoded"),
+      };
+      previousStats = inbound;
+    }
     updateMetrics();
     checkFrames(decoded);
   } catch (err) {
@@ -548,8 +589,13 @@ for (const btn of document.querySelectorAll(".vpad-btn")) {
     else if (down) virtualButtonsMask |= bit;
     else virtualButtonsMask &= ~bit;
     btn.classList.toggle("pressed", down);
+    sendInput();
   };
-  btn.addEventListener("pointerdown", set(true));
+  btn.addEventListener("pointerdown", (e) => {
+    // O toque continua valendo mesmo se o dedo escorregar para fora do botão
+    if (e.isTrusted) btn.setPointerCapture(e.pointerId);
+    set(true)(e);
+  });
   for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
     btn.addEventListener(type, set(false));
   }
@@ -563,6 +609,7 @@ for (const stick of document.querySelectorAll(".vpad-stick")) {
     virtualAxes[`${side}x`] = Number(applyDeadzone(x, 0.12).toFixed(3));
     virtualAxes[`${side}y`] = Number(applyDeadzone(y, 0.12).toFixed(3));
     knob.style.transform = `translate(${x * 32}px, ${y * 32}px)`;
+    sendInput();
   };
   const track = (e) => {
     if (e.pointerId !== pointer) return;
@@ -578,7 +625,8 @@ for (const stick of document.querySelectorAll(".vpad-stick")) {
     stick.setPointerCapture(e.pointerId);
     track(e);
   });
-  stick.addEventListener("pointermove", track);
+  // O evento "raw" chega na hora; o comum espera o próximo quadro da tela
+  stick.addEventListener("onpointerrawupdate" in window ? "pointerrawupdate" : "pointermove", track);
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
     stick.addEventListener(type, (e) => {
       if (e.pointerId !== pointer) return;
@@ -594,6 +642,7 @@ function releaseVirtualPad() {
   for (const k in virtualAxes) virtualAxes[k] = 0;
   for (const el of virtualPad.querySelectorAll(".pressed")) el.classList.remove("pressed");
   for (const el of virtualPad.querySelectorAll(".vpad-knob")) el.style.transform = "";
+  sendInput();
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -609,5 +658,5 @@ window.addEventListener("online", () => {
   if (!sessionEnded && !ws) retryNow();
 });
 
-requestAnimationFrame(pollGamepadLoop);
+setInterval(sendInput, INPUT_POLL_MS);
 startWebRTC();

@@ -9,7 +9,16 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
-use webrtc::track::track_local::TrackLocalWriter;
+use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
+use webrtc::rtp::extension::HeaderExtension;
+use webrtc::rtp::packet::Packet;
+use webrtc::util::Unmarshal;
+
+/// Pede ao navegador para exibir cada quadro assim que chegar, sem fila de suavização.
+const NO_DELAY: [HeaderExtension; 1] = [HeaderExtension::PlayoutDelay(PlayoutDelayExtension {
+    min_delay: 0,
+    max_delay: 0,
+})];
 
 pub struct VideoPipeline {
     child: Arc<Mutex<Option<Child>>>,
@@ -71,6 +80,20 @@ pub struct CaptureSettings {
     pub max_height: u32,
 }
 
+/// Limita quanto um quadro grande pode estourar o bitrate: 100 ms de vídeo. Quadros-chave enormes
+/// formam fila na rede e viram atraso visível. Formatos fora de `6000k`/`6M` passam como estão.
+fn burst_limit(bitrate: &str) -> String {
+    let (digits, kilo) = match bitrate.trim_end_matches(['k', 'K', 'm', 'M']) {
+        d if bitrate.ends_with(['m', 'M']) => (d, 1000.0),
+        d if bitrate.ends_with(['k', 'K']) => (d, 1.0),
+        d => (d, 0.001),
+    };
+    match digits.parse::<f64>() {
+        Ok(v) if v > 0.0 => format!("{}k", (v * kilo / 10.0).ceil().max(1.0)),
+        _ => bitrate.to_string(),
+    }
+}
+
 /// `max_height`: limite de altura. No NVENC só passe quando a tela for maior, pois reduzir exige
 /// trazer o quadro da GPU para a CPU.
 pub fn build_ffmpeg_args(
@@ -82,6 +105,7 @@ pub fn build_ffmpeg_args(
 ) -> Vec<String> {
     let dest = format!("rtp://127.0.0.1:{port}?pkt_size=1200");
     let gop = (fps / 2).max(15).to_string();
+    let bufsize = burst_limit(bitrate);
     if use_nvenc {
         let mut input = format!("ddagrab=framerate={fps}:draw_mouse=1");
         if let Some(h) = max_height {
@@ -110,7 +134,7 @@ pub fn build_ffmpeg_args(
             "-maxrate",
             bitrate,
             "-bufsize",
-            "1500k",
+            &bufsize,
             "-g",
             &gop,
             "-bf",
@@ -118,6 +142,10 @@ pub fn build_ffmpeg_args(
             "-delay",
             "0",
             "-zerolatency",
+            "1",
+            "-fps_mode",
+            "passthrough",
+            "-flush_packets",
             "1",
             "-f",
             "rtp",
@@ -155,6 +183,14 @@ pub fn build_ffmpeg_args(
             "0",
             "-b:v",
             bitrate,
+            "-maxrate",
+            bitrate,
+            "-bufsize",
+            &bufsize,
+            "-fps_mode",
+            "passthrough",
+            "-flush_packets",
+            "1",
             "-f",
             "rtp",
             &dest,
@@ -213,9 +249,11 @@ impl VideoPipeline {
                         if list.is_empty() {
                             continue;
                         }
-                        let packet = &buf[..n];
+                        let Ok(packet) = Packet::unmarshal(&mut &buf[..n]) else {
+                            continue;
+                        };
                         for track in list.iter() {
-                            match track.write(packet).await {
+                            match track.write_rtp_with_extensions(&packet, &NO_DELAY).await {
                                 Ok(written) => {
                                     if !logged_tx && written > 0 {
                                         info!(
@@ -385,6 +423,23 @@ async fn spawn_and_probe_ffmpeg(
         .stderr(Stdio::piped())
         .args(args);
 
+    // Com o jogo ocupando a CPU, o FFmpeg não pode esperar a vez para capturar o quadro. O libx264
+    // recebe uma prioridade menor porque usa vários núcleos e tiraria desempenho do jogo.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        cmd.creation_flags(
+            CREATE_NO_WINDOW
+                | if use_nvenc {
+                    HIGH_PRIORITY_CLASS
+                } else {
+                    ABOVE_NORMAL_PRIORITY_CLASS
+                },
+        );
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Não foi possível executar ffmpeg: {e}"))?;
@@ -446,6 +501,20 @@ mod tests {
         assert!(cpu.contains("scale=-2:'min(1080,trunc(ih/2)*2)'"), "{cpu}");
         let native = build_ffmpeg_args(1, true, 60, "6000k", None).join(" ");
         assert!(!native.contains("hwdownload"), "1080p ou menos fica na GPU: {native}");
+    }
+
+    #[test]
+    fn encoder_never_queues_or_bursts() {
+        assert_eq!(burst_limit("6000k"), "600k");
+        assert_eq!(burst_limit("10M"), "1000k");
+        assert_eq!(burst_limit("4000000"), "400k");
+        assert_eq!(burst_limit("estranho"), "estranho");
+        for nvenc in [true, false] {
+            let args = build_ffmpeg_args(1, nvenc, 60, "6000k", None).join(" ");
+            for part in ["-maxrate 6000k", "-bufsize 600k", "-bf 0", "-fps_mode passthrough"] {
+                assert!(args.contains(part), "nvenc={nvenc} sem {part}: {args}");
+            }
+        }
     }
 
     #[test]
