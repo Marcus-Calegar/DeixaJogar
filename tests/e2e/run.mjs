@@ -465,7 +465,8 @@ const environments = {
 const queue = Object.entries(tests).filter(([name]) => name.includes(process.argv[2] ?? ""));
 // A mesma permissão que a janela do app usa para o som começar sem clique
 const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
-let port = 18100 + (process.pid % 500) * 20;
+// Abaixo da faixa que o sistema usa para conexões de saída, senão às vezes a porta já está ocupada
+let port = 10000 + (process.pid % 350) * 60;
 let failed = 0;
 async function worker() {
   for (let next; (next = queue.shift()); ) {

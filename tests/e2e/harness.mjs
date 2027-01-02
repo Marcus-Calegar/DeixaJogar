@@ -58,8 +58,8 @@ export class Host {
     };
     h.proc = spawn(binary, { env: h.env });
     // O PC do amigo: outra cópia do app, que só tem em comum o servidor de recados
-    h.guestUrl = `http://127.0.0.1:${port + 20000}`;
-    const guestEnv = { ...h.env, DEIXAJOGAR_PORT: String(port + 20000), DEIXAJOGAR_DATA: join(h.dir, "amigo") };
+    h.guestUrl = `http://127.0.0.1:${port + 30}`;
+    const guestEnv = { ...h.env, DEIXAJOGAR_PORT: String(port + 30), DEIXAJOGAR_DATA: join(h.dir, "amigo") };
     h.guestProc = spawn(binary, { env: guestEnv, stdio: "ignore" });
     for (const s of [h.proc.stdout, h.proc.stderr]) s.on("data", (d) => (h.log += d));
     await until("app no ar", async () => (await fetch(`${h.url}/servers.json`)).ok && (await fetch(`${h.guestUrl}/servers.json`)).ok, 20000);
