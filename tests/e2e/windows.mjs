@@ -82,7 +82,10 @@ try {
 
   // O Windows precisa enxergar um controle Xbox plugado pelo app
   const pads = () => execSync(`powershell -NoProfile -Command "(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\\VID_045E&PID_028E*' } | Measure-Object).Count"`).toString().trim();
-  await until("controle no Windows", async () => Number(pads()) >= 1, 30000);
+  await until("controle no Windows", async () => Number(pads()) >= 1, 45000).catch((e) => {
+    console.log(execSync(`powershell -NoProfile -Command "Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_045E|VIGEM|Nefarius' -or $_.FriendlyName -match 'Virtual Gamepad|Xbox' } | Format-List Status,Problem,ProblemDescription,FriendlyName,InstanceId; Get-WindowsDriver -Online -ErrorAction SilentlyContinue | Where-Object OriginalFileName -match 'xusb|vigem' | Format-List OriginalFileName; Test-Path C:\\Windows\\INF\\xusb22.inf"`).toString());
+    throw e;
+  });
   step("Windows reconhece o controle do amigo");
 
   console.log("        sons:", JSON.stringify((await host.state()).sounds));

@@ -276,7 +276,13 @@ struct PadSlot {
     pad: Option<Box<dyn VirtualPad>>,
     /// Prazo para soltar os botões; `None` quando o controle já está neutro.
     release_at: Option<Instant>,
+    /// Próxima tentativa de plugar e quantas ainda restam. Logo após instalar o driver, o Windows
+    /// leva alguns segundos preparando o aparelho e recusa as primeiras.
+    retry: Option<(Instant, u8)>,
 }
+
+/// Espera entre tentativas de plugar, e quantas são.
+const PLUG_RETRY: (Duration, u8) = (Duration::from_millis(1500), 12);
 
 impl PadSlot {
     fn apply(&mut self, report: &XGamepad) {
@@ -298,7 +304,7 @@ fn run_pad_thread(
     let neutral = XGamepad::default();
 
     loop {
-        let cmd = match slots.iter().filter_map(|s| s.release_at).min() {
+        let cmd = match slots.iter().flat_map(|s| [s.release_at, s.retry.map(|r| r.0)]).flatten().min() {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
         };
@@ -313,27 +319,45 @@ fn run_pad_thread(
                 s.apply(&neutral);
             }
         }
-        match cmd {
-            Ok(GamepadCmd::PlugIn(i)) => {
-                if slots[i].pad.is_some() {
-                    continue;
+        let asked = match &cmd {
+            Ok(GamepadCmd::PlugIn(slot)) => Some(*slot),
+            _ => None,
+        };
+        for (i, s) in slots.iter_mut().enumerate() {
+            let left = match s.retry {
+                _ if asked == Some(i) => PLUG_RETRY.1,
+                Some((at, left)) if at <= now => left,
+                _ => continue,
+            };
+            s.retry = None;
+            if s.pad.is_some() {
+                continue;
+            }
+            match connect(i, rumble) {
+                Ok(p) => {
+                    info!("Controle {} plugado no Windows.", i + 2);
+                    driver_flag.store(true, Ordering::SeqCst);
+                    plugged[i].store(true, Ordering::SeqCst);
+                    s.pad = Some(p);
                 }
-                match connect(i, rumble) {
-                    Ok(p) => {
-                        info!("Controle {} virtual (Xbox 360) plugado no Windows!", i + 2);
-                        driver_flag.store(true, Ordering::SeqCst);
-                        plugged[i].store(true, Ordering::SeqCst);
-                        slots[i].pad = Some(p);
+                // Sem driver não adianta insistir: a instalação avisa quando terminar
+                Err(PlugError::DriverMissing) => driver_flag.store(false, Ordering::SeqCst),
+                Err(PlugError::Failed(e)) => {
+                    warn!("Controle {}: {e}", i + 2);
+                    if left > 0 {
+                        s.retry = Some((Instant::now() + PLUG_RETRY.0, left - 1));
                     }
-                    Err(PlugError::DriverMissing) => driver_flag.store(false, Ordering::SeqCst),
-                    Err(PlugError::Failed(e)) => warn!("Controle virtual: {e}"),
                 }
             }
+        }
+        match cmd {
+            Ok(GamepadCmd::PlugIn(_)) => {}
             Ok(GamepadCmd::Update(i, pkt)) => slots[i].apply(&map_packet_to_xgamepad(&pkt)),
             Ok(GamepadCmd::Neutral(i)) => slots[i].apply(&neutral),
             Ok(GamepadCmd::Unplug(i)) => {
                 // Zera estado antes de desplugar para não deixar botão preso
                 slots[i].apply(&neutral);
+                slots[i].retry = None;
                 if slots[i].pad.take().is_some() {
                     plugged[i].store(false, Ordering::SeqCst);
                     info!("Controle {} virtual desplugado.", i + 2);
@@ -557,6 +581,29 @@ mod tests {
             serde_json::from_str(r#"{"seq":7,"buttons":1,"lt":255,"rt":0,"lx":0.5,"ly":-1}"#).unwrap();
         assert_eq!(m.seq, Some(7));
         assert_eq!((m.packet.buttons, m.packet.lt, m.packet.ly), (1, 255, -1.0));
+    }
+
+    #[test]
+    fn keeps_trying_while_windows_prepares_the_device() {
+        let (tx, rx) = mpsc::channel();
+        let mut failures = 2;
+        let ctl = VirtualGamepadController::with_connector(
+            true,
+            Box::new(move |_, _| {
+                if failures > 0 {
+                    failures -= 1;
+                    return Err(PlugError::Failed("ainda não".into()));
+                }
+                Ok(Box::new(FakePad(tx.clone())))
+            }),
+        );
+        ctl.plug_in(0);
+        thread::sleep(Duration::from_millis(300));
+        assert!(!ctl.is_plugged_in(0));
+        thread::sleep(PLUG_RETRY.0 * 2);
+        assert!(ctl.is_plugged_in(0), "deveria ter insistido");
+        ctl.update(0, press_a());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(XButtons::A));
     }
 
     #[test]
