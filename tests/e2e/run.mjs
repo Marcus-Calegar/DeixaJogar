@@ -121,9 +121,7 @@ const tests = {
     const page = await h.play(await h.context({ viewport: { width: 360, height: 800 } }));
     const panel = await (await h.context()).newPage();
     await panel.goto(`${h.url}/host.html`);
-    // Sem placa de vídeo, compilar o 3D ocupa o painel por alguns segundos
-    await until("painel pronto", () => panel.evaluate("!!window.monitor3d"), 15000);
-    await sleep(500);
+    await until("painel conectado", async () => (await panel.textContent("#hostConnBadge")).includes("Conectado"));
     await page.click("#toggleVPadBtn");
 
     const covered = () =>
@@ -197,8 +195,22 @@ const tests = {
     assert.ok(sent.filter((t) => t < 45).length >= 3, `sem repetição rápida: ${sent}`);
   },
 
+  async "sem placa de vídeo o 3D se desliga e tudo funciona"(h) {
+    // O Chromium de teste não tem GPU: é exatamente esse caso
+    const context = await h.context({ reducedMotion: "no-preference" });
+    const lobby = await h.guest(context);
+    await sleep(1500);
+    assert.equal(await lobby.evaluate(`document.body.classList.contains("has-3d")`), false);
+    const panel = await context.newPage();
+    await panel.goto(`${h.url}/host.html`);
+    await until("canvas retirado", async () => (await panel.locator("#padMonitor").count()) === 0);
+    await panel.click('[data-action="approve"]');
+    await until("convidado dentro", async () => !!(await h.state()).active_session);
+  },
+
   async "lobby em 3D carrega e o painel só desenha quando precisa"(h) {
     const context = await h.context({ reducedMotion: "no-preference" });
+    await context.addInitScript(() => localStorage.setItem("deixajogar_3d", "sempre"));
     const errors = [];
     const lobby = await context.newPage();
     lobby.on("pageerror", (e) => errors.push(e.message));
@@ -268,9 +280,13 @@ const tests = {
     const panel = await (await h.context()).newPage();
     await panel.goto(`${h.url}/host.html`);
     await until("três vagas no painel", async () => (await panel.locator(".seat").count()) === 3);
+    for (const p of [ana, caio]) await p.evaluate("window.samePc = pc");
     await panel.locator(".seat", { hasText: "Bia" }).locator("button").click();
     await until("Bia fora", async () => (await overlay(bia)) === "Sessão encerrada", 4000);
-    assert.ok((await watching(ana)) && (await watching(caio)), "os outros continuam");
+    for (const p of [ana, caio]) {
+      await until("os outros continuam", () => watching(p), 4000);
+      assert.ok(await p.evaluate("window.samePc === pc && pc.connectionState === 'connected'"), "sem reconectar");
+    }
     assert.equal(captures(), "1");
 
     // O monitor mostra só o controle escolhido

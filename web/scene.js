@@ -195,7 +195,25 @@ export function createController(bodyColor = COLORS.mango) {
 
 // ---------------------------------------------------------------- base
 
+function drawsOnCpu() {
+  // Nem todo navegador recusa `failIfMajorPerformanceCaveat`, então o nome também é conferido
+  const gl = document.createElement("canvas").getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+  if (!gl) return true;
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  gl.getExtension("WEBGL_lose_context")?.loseContext();
+  return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(name);
+}
+
+/**
+ * Sem placa de vídeo o navegador desenharia o 3D na CPU, a mesma que roda o jogo e codifica o vídeo.
+ * Nesse caso a criação falha de propósito e a página segue sem 3D.
+ * (`deixajogar_3d = "sempre"` no localStorage força, para testes.)
+ */
 function createRenderer(canvas, shadows) {
+  if (localStorage.getItem("deixajogar_3d") !== "sempre" && drawsOnCpu()) {
+    throw new Error("sem aceleração gráfica");
+  }
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "low-power" });
   renderer.shadowMap.enabled = shadows;
   renderer.shadowMap.type = T.PCFShadowMap;

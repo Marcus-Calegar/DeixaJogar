@@ -67,7 +67,7 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
    - **`webrtc 0.17`:** não atualizar às cegas para `0.21+` (API Sans-I/O incompatível). Mantenha sanitização de `sdpMid: ""`, filtro `NetworkType::Udp4` + `is_usable_ice_ipv4` e `gathering_complete_promise()` na `SDP Answer`.
    - **Gamepad W3C → XInput:** na Web Gamepad API, eixo Y `-1.0` é **cima**; no XInput, `thumb_ly/ry` positivo é **cima** (mantenha a inversão em `src/gamepad.rs`).
    - **Mobile CSS:** preserve `height: 100dvh` e os botões de recuperação no overlay de `/play.html` para que o usuário nunca fique preso no celular.
-   - **Latência é o objetivo do projeto:** nada de 3D, animação ou desfoque em `/play.html` com o vídeo rodando. No painel, o 3D só desenha quando o controle muda (ele usa a GPU do jogo). Meça antes e depois com `node tests/e2e/latency.mjs`.
+   - **Latência é o objetivo do projeto:** nada de 3D, animação ou desfoque em `/play.html` com o vídeo rodando. No painel, o 3D só desenha quando o controle muda (ele usa a GPU do jogo), e sem placa de vídeo o 3D nem liga. Meça antes e depois com `node tests/e2e/latency.mjs`.
    - **Exibição imediata:** mantenha a extensão `playout-delay` (`src/capture.rs` e `src/rtc.rs`) e a leitura do controle a cada 4 ms em `web/player.js`.
    - **Som em `stream` separado:** nunca junte áudio e vídeo no mesmo `stream`/elemento, ou o navegador atrasa a imagem para sincronizar.
    - **Pausa de privacidade:** com `media.paused`, a tela não pode ser lida (`build_blank_args`). Toda troca de captura passa por `reconfigure`, que fecha a passagem antes.
