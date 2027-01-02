@@ -627,7 +627,8 @@ mod tests {
     fn every_encoder_is_tuned_for_low_latency() {
         for (grab, e) in ATTEMPTS {
             let a = build_ffmpeg_args(5004, (grab, e), &cfg(Kind::Screen, true, 1080, 1080)).join(" ");
-            for part in ["framerate=120", "-g 60", "-bf 0", "-maxrate 20000k", "-bufsize 2000k", "-fps_mode passthrough"] {
+            let rate = if grab == Grab::Gpu { "framerate=120" } else { "-framerate 120" };
+            for part in [rate, "-g 60", "-bf 0", "-maxrate 20000k", "-bufsize 2000k", "-fps_mode passthrough"] {
                 assert!(a.contains(part), "{e:?} sem {part}: {a}");
             }
             assert!(a.ends_with("rtp://127.0.0.1:5004?pkt_size=1200"), "{a}");
