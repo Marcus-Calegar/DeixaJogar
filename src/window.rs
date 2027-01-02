@@ -6,6 +6,39 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+/// Amarra tudo o que o app abrir à vida dele. Mesmo se ele for fechado à força, o Windows encerra
+/// junto a captura de tela: ninguém continua sendo filmado sem saber.
+#[cfg(windows)]
+pub fn tie_children_to_app() {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: estrutura zerada e com o tamanho informado. O identificador do grupo fica aberto de
+    // propósito: é o fechamento dele, no fim do processo, que encerra os filhos.
+    let ok = unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        !job.is_null()
+            && SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+    };
+    if !ok {
+        warn!("Não consegui amarrar os processos filhos ao app.");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn tie_children_to_app() {}
+
 pub fn open(url: &str, data_dir: &Path) {
     let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
     let apps = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"];

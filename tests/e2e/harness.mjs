@@ -66,7 +66,7 @@ export class Host {
     return h;
   }
   async stop() {
-    if (this.proc.exitCode === null) {
+    if (this.proc.exitCode === null && this.proc.signalCode === null) {
       const exited = new Promise((r) => this.proc.once("exit", r));
       this.proc.kill("SIGINT");
       if ((await Promise.race([exited, sleep(5000)])) === undefined) {
@@ -76,7 +76,7 @@ export class Host {
     }
     this.guestProc.kill("SIGKILL");
     this.broker.stop();
-    rmSync(this.dir, { recursive: true, force: true });
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
   async context(options = {}) {
     // Sem animação: vários WebGL por software disputariam a CPU com o vídeo medido

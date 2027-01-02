@@ -1,19 +1,22 @@
 // Ensaio em Windows de verdade: o executável final, download e driver reais, captura real de tela e
 // janela, e os servidores públicos reais. Roda no GitHub Actions (precisa de internet).
-import { execSync, spawnSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { Host, chromium, overlay, sleep, until, watching } from "./harness.mjs";
 
-const args = ["--autoplay-policy=no-user-gesture-required"];
-const browser = await chromium.launch({ args });
-// Janela colorida que faz o papel do jogo
-const game = await chromium.launch({ headless: false, args: [...args, "--window-size=900,640", "--window-position=40,40"] });
-const scene = await (await game.newContext({ viewport: null })).newPage();
-await scene.setContent(`<title>Jogo de Ensaio</title><body style="margin:0;background:#00c800;overflow:hidden">
-  <canvas width=60 height=60></canvas><script>
-  const g=document.querySelector("canvas").getContext("2d");let n=0;
-  (function f(){g.fillStyle=n++%2?"#00c800":"#00c000";g.fillRect(0,0,60,60);requestAnimationFrame(f)})()</script>`);
+const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
+// Janela verde que faz o papel do jogo. Sem placa de vídeo, só janelas clássicas são capturáveis.
+const form = `
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $f = New-Object Windows.Forms.Form -Property @{ Text='Jogo de Ensaio'; Width=900; Height=640; StartPosition='Manual'; Left=60; Top=60; TopMost=$true }
+  $f.BackColor = [Drawing.Color]::FromArgb(0, 200, 0)
+  $b = New-Object Windows.Forms.Label -Property @{ Width=60; Height=60 }; $f.Controls.Add($b)
+  $n = 0; $t = New-Object Windows.Forms.Timer -Property @{ Interval=15 }
+  $t.Add_Tick({ $script:n++; $b.BackColor = [Drawing.Color]::FromArgb(0, 150 + ($script:n % 2) * 40, 0) }); $t.Start()
+  [void]$f.ShowDialog()`;
+const game = spawn("powershell", ["-NoProfile", "-STA", "-Command", form], { stdio: "ignore" });
+await sleep(6000);
 
 const host = await Host.start(browser, 21000, {
   DEIXAJOGAR_BROKERS: undefined,
@@ -60,7 +63,8 @@ try {
     });
   await until("só a janela do jogo", async () => {
     const [r, g, b] = await color();
-    return g > 150 && r < 70 && b < 70;
+    if (g > 150 && r < 70 && b < 70) return true;
+    throw new Error(`cor ${[r, g, b]}`);
   }, 20000);
   step("janela escolhida ao vivo");
 
@@ -85,12 +89,23 @@ try {
   await page.click("#leaveBtn");
   await until("controle retirado", async () => Number(pads()) === 0, 30000);
   step("sair desliga o controle");
+
+  // Fechado à força (travou, Gerenciador de Tarefas): nada pode continuar capturando a tela
+  const again = await host.knock(await host.context(), "Bia");
+  await host.accept("Bia");
+  await again.waitForURL("**/play.html");
+  await until("vídeo de novo", () => watching(again), 40000);
+  const captures = () => spawnSync("tasklist", ["/FI", "IMAGENAME eq ffmpeg.exe", "/NH"]).stdout.toString().match(/ffmpeg\.exe/g)?.length ?? 0;
+  assert.ok(captures() > 0);
+  host.proc.kill("SIGKILL");
+  await until("captura encerrada junto", () => captures() === 0, 8000);
+  step("fechar à força também encerra a captura");
 } catch (e) {
   console.log(`FALHOU  ${e.stack}\n--- registro do app\n${host.log.slice(-6000)}`);
   process.exitCode = 1;
 } finally {
+  game.kill();
   await host.stop();
-  await game.close();
   await browser.close();
 }
 process.exit();

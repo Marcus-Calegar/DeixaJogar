@@ -251,7 +251,8 @@ fn gdi_input(cfg: &CaptureSettings) -> Vec<String> {
 fn input_args(grab: Grab, encoder: Encoder, cfg: &CaptureSettings) -> Vec<String> {
     if grab == Grab::Gdi {
         let (w, h) = cfg.source.fit(cfg.max_height);
-        let scale = ["-vf".to_string(), format!("scale={w}:{h}:flags=fast_bilinear")];
+        let scale = ["-vf".to_string(), // `fps` fixa a taxa: o FFmpeg não consegue estimá-la aqui e erraria a conta do bitrate
+            format!("fps={},scale={w}:{h}:flags=fast_bilinear", cfg.fps)];
         return [gdi_input(cfg), scale.to_vec()].concat();
     }
     let mut input = capture_filter(cfg);

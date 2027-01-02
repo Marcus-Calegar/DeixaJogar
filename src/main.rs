@@ -29,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() {
     let config = AppConfig::from_vars(|k| std::env::var(k).ok());
     start_log(&config);
+    window::tie_children_to_app();
     // O pós-quântico do aviso exigiria outra biblioteca em C; os recados já têm criptografia própria
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
