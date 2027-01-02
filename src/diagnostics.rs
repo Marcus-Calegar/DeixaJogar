@@ -143,7 +143,7 @@ pub async fn run(vigem_ready: bool, port: u16, serve_command: &str) -> Vec<Check
             "Controle virtual",
             Level::Error,
             "Sem o driver, o amigo vê o jogo mas não controla nada. Instale e reabra o DeixaJogar.",
-            Some("winget install Nefarius.ViGEmBus"),
+            Some("winget install ViGEm.ViGEmBus"),
         )
     });
     list.extend(tailscale_checks(

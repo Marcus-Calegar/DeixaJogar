@@ -26,6 +26,9 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 - [x] Baixa latência medida: `playout-delay` zero, encoder sem fila, controle lido a 250 Hz com repetição e medidor em `tests/e2e/latency.mjs`.
 - [x] Visual novo: lobby 3D com controle interativo e TV com minijogo, painel com Controle 2 em 3D e player sem nada que dispute a GPU com o vídeo.
 - [x] CI no Windows (clippy + testes) e testes ponta a ponta no Chromium com vídeo sintético.
+- [x] ID correto do winget para o ViGEmBus (`ViGEm.ViGEmBus` em vez de `Nefarius.ViGEmBus`).
+- [x] Scripts fáceis para Windows (`Iniciar.cmd`, `Parar.cmd`, `Diagnosticar.cmd` e equivalentes em `scripts/`).
+- [x] Smoke test ponta a ponta real no Windows (`tests/e2e/windows-smoke.mjs`) validando captura `ddagrab`/`h264_nvenc`, WebRTC e decodificação H.264 no Chromium.
 
 ---
 
@@ -38,6 +41,7 @@ Consulte-o junto com [AGENTS.md](./AGENTS.md) antes de iniciar novas tarefas ou 
 5. **Ordem dos controles:** quem define o número no jogo é o Windows. Sem um controle físico do anfitrião ligado, o primeiro amigo pode virar o jogador 1.
 6. **Sem licença definida:** falta um arquivo `LICENSE`, decisão do dono do projeto; sem ele o código não é formalmente open source.
 7. **Sem chat de voz integrado:** os amigos conversam por fora (Discord/WhatsApp).
+8. **Sem regra no Firewall do Windows, convidados remotos ficam sem imagem:** o tráfego UDP de WebRTC é bloqueado fora do loopback. O `Diagnosticar.cmd` agora detecta a ausência da regra e indica o comando `scripts/liberar-firewall.ps1` (como Administrador).
 
 ---
 

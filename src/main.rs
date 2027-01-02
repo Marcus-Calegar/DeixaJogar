@@ -35,7 +35,7 @@ async fn main() {
     let vigem_status = if gamepad.is_driver_available() {
         "OK (Xbox 360 virtual ativo)"
     } else {
-        "AUSENTE (modo telemetria — instale: winget install Nefarius.ViGEmBus)"
+        "AUSENTE (modo telemetria — instale: winget install ViGEm.ViGEmBus)"
     };
 
     let ts_cmd = cfg.tailscale_serve_command();

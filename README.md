@@ -31,9 +31,9 @@
 - **Rust** (`cargo` / `rustc`)
 - **FFmpeg** no `PATH` (com suporte a `ddagrab`; `h264_nvenc` recomendado para GPU NVIDIA)
 - **Tailscale** (opcional para testar localmente em `localhost`, necessário para acesso externo/celular com HTTPS e Gamepad API)
-- **Driver ViGEmBus** (para o Controle 2 virar um Xbox 360 real no Windows):
+- **Driver ViGEmBus** (para o Controle 2 virar um Xbox 360 real no Windows; rode como Administrador e reinicie o PC depois):
   ```powershell
-  winget install Nefarius.ViGEmBus
+  winget install ViGEm.ViGEmBus
   ```
   Ou baixe em [nefarius/ViGEmBus Releases](https://github.com/nefarius/ViGEmBus/releases).  
   *(Sem o driver instalado, o servidor ainda sobe normalmente em modo telemetria para testes de vídeo e lobby.)*
@@ -71,7 +71,15 @@ Principais variáveis:
 
 ## Como rodar
 
-### Usando o script auxiliar (Windows PowerShell)
+### Jeito fácil (clique duplo no Windows)
+
+Na raiz do projeto existem três atalhos:
+
+- **`Iniciar.cmd`** — compila em `release` (se necessário), sobe o servidor em segundo plano gravando logs em `logs\` e abre o Painel do Anfitrião. Para também ligar o `tailscale serve`, rode `powershell -ExecutionPolicy Bypass -File .\scripts\iniciar.ps1 -Tailscale`.
+- **`Parar.cmd`** — encerra as sessões ativas, o `deixajogar.exe` e qualquer `ffmpeg.exe` filho dele (com `-Tailscale` em `scripts\parar.ps1` desativa também o `tailscale serve`).
+- **`Diagnosticar.cmd`** — verifica Cargo, FFmpeg (`ddagrab` + `h264_nvenc` com teste de 30 quadros), ViGEmBus, regra do Firewall do Windows, Tailscale, status da API e últimas linhas de `logs\`.
+
+### Usando o script auxiliar (primeiro plano)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start-host.ps1
@@ -162,6 +170,16 @@ O player mostra a latência de rede e navegador ao vivo. Para medir o atraso que
 
 ```bash
 cargo build --release && DEIXAJOGAR_BIN=target/release/deixajogar node tests/e2e/latency.mjs
+```
+
+Para um teste ponta a ponta real no Windows (servidor `release`, FFmpeg real e Chromium):
+
+```powershell
+cargo build --release
+cd tests\e2e
+npm install
+npx playwright install chromium
+node windows-smoke.mjs
 ```
 
 ---
