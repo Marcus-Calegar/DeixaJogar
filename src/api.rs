@@ -36,6 +36,7 @@ assets! {
     "player.js" => "text/javascript; charset=utf-8",
     "room.js" => "text/javascript; charset=utf-8",
     "pad-setup.js" => "text/javascript; charset=utf-8",
+    "keyboard.js" => "text/javascript; charset=utf-8",
     "gamepad.js" => "text/javascript; charset=utf-8",
     "scene.js" => "text/javascript; charset=utf-8",
     "icon.svg" => "image/svg+xml",
@@ -54,6 +55,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/requests/{guest}/accept", post(request_accept))
         .route("/api/requests/{guest}/reject", post(request_reject))
         .route("/api/sessions/{id}/stop", post(session_stop))
+        .route("/api/sessions/{id}/typing/{on}", post(session_typing))
         .route("/api/media", post(media))
         .route("/api/sources", get(source_list))
         .route("/api/sources/{kind}/{id}/thumbnail", get(thumbnail))
@@ -114,6 +116,14 @@ async fn request_reject(State(state): State<Arc<AppState>>, Path(guest): Path<St
 
 async fn session_stop(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     state.stop_session(&id, "Seu amigo encerrou a partida.").await;
+    ok()
+}
+
+async fn session_typing(
+    State(state): State<Arc<AppState>>,
+    Path((id, on)): Path<(String, bool)>,
+) -> Response {
+    state.set_typing(&id, on).await;
     ok()
 }
 
@@ -312,10 +322,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn quality_never_drops_below_120_fps() {
+    async fn quality_stays_in_range() {
         let (addr, state) = start().await;
         assert_eq!(state.media.borrow().fps, 120);
-        for bad in [r#"{"fps":60}"#, r#"{"fps":500}"#, r#"{"max_height":721}"#, r#"{"x":1}"#] {
+        for bad in [r#"{"fps":30}"#, r#"{"fps":500}"#, r#"{"max_height":721}"#, r#"{"x":1}"#] {
             assert!(send(addr, "POST", "/api/media", "", bad).await >= 400, "{bad}");
         }
         assert_eq!(send(addr, "POST", "/api/media", "", r#"{"fps":240}"#).await, 200);

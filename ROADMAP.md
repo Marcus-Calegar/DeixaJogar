@@ -7,7 +7,9 @@
 - [x] Instalação automática do FFmpeg e do driver do controle, com versão fixa e conferência SHA-256.
 - [x] Tela inteira, outra tela ou uma janela só, com miniaturas.
 - [x] Som separado por programa, com escolha dos dois lados.
-- [x] 720p a Fonte, de 120 a 240 FPS. Codificação por NVIDIA, AMD, Intel ou processador.
+- [x] Teclado e mouse, com liberação de quem mostra.
+- [x] Qualidade que se ajusta à internet e imagem que se recupera sozinha.
+- [x] 720p a Fonte, de 60 a 240 FPS. Codificação por NVIDIA, AMD, Intel ou processador.
 - [x] Até 3 amigos, pausa de privacidade, vibração, controle na tela e assistente para controles genéricos.
 - [x] Reconexão automática à mesma partida.
 
@@ -19,8 +21,9 @@
 4. **Mais de 6 programas com som ligado ao mesmo tempo:** os excedentes não são enviados.
 5. **ViGEmBus foi aposentado** pelo autor. Funciona, mas precisará de substituto.
 6. **Sem assinatura digital:** o Windows mostra um aviso ao abrir.
-7. **Sem licença definida:** falta um arquivo `LICENSE`, decisão do dono do projeto.
-8. **AMD, Intel, NVENC, vibração e monitores de 120 Hz** ainda não foram testados em PC de verdade.
+7. **Teclado e mouse não alcançam programas abertos como administrador** nem a tela de confirmação do Windows.
+8. **Sem licença definida:** falta um arquivo `LICENSE`, decisão do dono do projeto.
+9. **AMD, Intel, NVENC, vibração e monitores de 120 Hz** ainda não foram testados em PC de verdade.
 
 ## Ideias
 

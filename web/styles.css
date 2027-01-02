@@ -502,7 +502,7 @@ dialog progress {
   min-width: 0;
 }
 
-.player strong,
+.player div strong,
 .player div span {
   display: block;
   overflow: hidden;
@@ -511,6 +511,49 @@ dialog progress {
 
 .player strong {
   font-size: 18px;
+}
+
+.player {
+  flex-wrap: wrap;
+}
+
+.typing-switch {
+  flex-basis: 100%;
+  justify-content: space-between;
+  padding-left: 60px;
+}
+
+.request p {
+  margin-top: 5px;
+}
+
+/* Seu teclado está no outro PC: borda e aviso, sem nada por cima do meio da imagem */
+body.typing .player-stage {
+  outline: 3px solid var(--mango);
+  outline-offset: -3px;
+}
+
+body.typing #remoteVideo {
+  cursor: none;
+}
+
+.keyboard-hint {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  z-index: 6;
+  padding: 6px 16px 8px;
+  border-radius: 0 0 14px 14px;
+  font-size: 14px;
+  color: var(--ink);
+  background: var(--mango);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+#keyboardBtn[aria-pressed="true"] {
+  --face: var(--mango);
+  --edge: var(--mango-deep);
 }
 
 .pad-number {

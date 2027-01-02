@@ -1,10 +1,28 @@
 //! A janela do app: o Edge (que já vem no Windows) em modo aplicativo, sem abas nem endereço.
 use crate::state::AppState;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// Medidas em pixels reais (com a escala do Windows em 150%, o mouse cairia no lugar errado) e
+/// relógio de 1 ms (o padrão de 15 ms seguraria os pacotes de vídeo).
+#[cfg(windows)]
+pub fn prepare_windows() {
+    use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    // SAFETY: ajustes do próprio processo, feitos uma vez na abertura.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        timeBeginPeriod(1);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn prepare_windows() {}
 
 /// Amarra tudo o que o app abrir à vida dele. Mesmo se ele for fechado à força, o Windows encerra
 /// junto a captura de tela: ninguém continua sendo filmado sem saber.
@@ -39,7 +57,8 @@ pub fn tie_children_to_app() {
 #[cfg(not(windows))]
 pub fn tie_children_to_app() {}
 
-pub fn open(url: &str, data_dir: &Path) {
+/// Devolve o processo da janela, quando é nosso.
+pub fn open(url: &str, data_dir: &Path) -> Option<Child> {
     let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
     let apps = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"];
     let browser = apps.iter().find_map(|app| {
@@ -49,6 +68,7 @@ pub fn open(url: &str, data_dir: &Path) {
             .map(|r| Path::new(&r).join(app))
             .find(|p| p.is_file())
     });
+    let ours = browser.is_some();
     let result = match browser {
         Some(exe) => Command::new(exe)
             .arg(format!("--app={url}"))
@@ -64,23 +84,63 @@ pub fn open(url: &str, data_dir: &Path) {
         None if cfg!(windows) => Command::new("cmd").args(["/C", "start", "", url]).spawn(),
         None => Command::new("xdg-open").arg(url).spawn(),
     };
-    if let Err(e) = result {
-        warn!("Não consegui abrir a janela ({e}). Abra {url} no navegador.");
+    match result {
+        Ok(child) => ours.then_some(child),
+        Err(e) => {
+            warn!("Não consegui abrir a janela ({e}). Abra {url} no navegador.");
+            None
+        }
     }
 }
 
-/// Termina quando a janela é fechada. Recarregar a página não conta.
-pub async fn wait_closed(state: &AppState) {
-    const GRACE: Duration = Duration::from_secs(6);
-    // A primeira abertura em um PC lento pode demorar
-    let mut deadline = Instant::now() + Duration::from_secs(120);
+/// O app só se encerra com certeza de que ninguém o está usando. Página sem contato não basta: ela
+/// recarrega, troca de tela e o Windows a adormece. Já aconteceu de fechar no meio da partida.
+fn is_abandoned(pages: usize, window_open: Option<bool>, playing: bool, quiet: Duration) -> bool {
+    pages == 0
+        && match window_open {
+            // O processo da janela é nosso: enquanto ele viver, a janela está lá
+            Some(open) => !open && quiet > Duration::from_secs(4),
+            // Aberta em um navegador que não controlamos: só o tempo diz, e sem partida em curso
+            None => !playing && quiet > Duration::from_secs(600),
+        }
+}
+
+/// Termina quando a janela é fechada.
+pub async fn wait_closed(state: &AppState, mut window: Option<Child>) {
+    let started = Instant::now();
+    let mut seen = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if state.windows.load(Ordering::SeqCst) > 0 {
-            deadline = Instant::now() + GRACE;
-        } else if Instant::now() > deadline {
+        let pages = state.windows.load(Ordering::SeqCst);
+        if pages > 0 {
+            seen = Instant::now();
+        }
+        let mut open = window.as_mut().map(|w| matches!(w.try_wait(), Ok(None)));
+        // O navegador às vezes entrega a janela a um processo que já existia e sai na hora
+        if open == Some(false) && started.elapsed() < Duration::from_secs(20) {
+            window = None;
+            open = None;
+        }
+        let playing = !state.sessions.read().await.is_empty();
+        if is_abandoned(pages, open, playing, seen.elapsed()) {
             info!("Janela fechada.");
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_closes_during_a_match() {
+        let long = Duration::from_secs(3600);
+        assert!(!is_abandoned(0, Some(true), false, long), "janela aberta, página adormecida");
+        assert!(!is_abandoned(0, None, true, long), "alguém jogando");
+        assert!(!is_abandoned(1, Some(false), false, long));
+        assert!(!is_abandoned(0, Some(false), false, Duration::from_secs(2)), "recarregando");
+        assert!(is_abandoned(0, Some(false), true, Duration::from_secs(5)), "fechou a janela");
+        assert!(is_abandoned(0, None, false, long));
     }
 }

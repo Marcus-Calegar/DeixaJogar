@@ -47,6 +47,7 @@ export class Host {
       ...(windows ? {} : { PATH: `${join(here, "bin")}:${process.env.PATH}` }),
       E2E_REAL_FFMPEG: realFfmpeg,
       E2E_FAIL_FLAG: h.failFlag,
+      E2E_WINDOW_FILE: join(h.dir, "janela.txt"),
       DEIXAJOGAR_PORT: String(port),
       DEIXAJOGAR_WINDOW: "off",
       DEIXAJOGAR_BROKERS: h.broker.url,

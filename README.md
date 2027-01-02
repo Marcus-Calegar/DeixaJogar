@@ -23,7 +23,8 @@ O Windows pode avisar que o aplicativo não é reconhecido, porque ele não tem 
 
 - **Tela ou janela:** mostre só o jogo ou a tela inteira, com miniaturas para escolher. Mostrando uma janela, o resto do PC não aparece.
 - **Som por programa, dos dois lados:** quem mostra escolhe quais programas saem do PC; quem joga escolhe quais quer ouvir e o volume de cada um. Navegador e apps de conversa começam desligados.
-- **Qualidade:** 720p, 1080p, 1440p ou Fonte (tamanho original), em 120, 144 ou 240 FPS.
+- **Qualidade:** 720p, 1080p, 1440p ou Fonte (tamanho original), em 60, 120, 144 ou 240 FPS. Se a internet não aguentar, a qualidade baixa e volta sozinha.
+- **Teclado e mouse:** o amigo pede, você libera, e tira quando quiser. **Ctrl+Alt+Q** devolve o teclado para quem está jogando.
 - **Esconder a tela:** para de capturar de verdade, cala o som e solta os controles até você voltar.
 - **Até 3 amigos** ao mesmo tempo, como controles 2, 3 e 4.
 

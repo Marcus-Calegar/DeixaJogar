@@ -27,9 +27,9 @@ for (const b of document.querySelectorAll("[data-home]")) b.addEventListener("cl
 
 // ---------------------------------------------------------------- mostrar meu jogo
 
-// "Fonte" manda do tamanho exato do que está sendo mostrado. 120 FPS é o mínimo do app.
+// "Fonte" manda do tamanho exato do que está sendo mostrado.
 const RESOLUTIONS = [[720, "720p"], [1080, "1080p"], [1440, "1440p"], [0, "Fonte"]];
-const FPS = [120, 144, 240];
+const FPS = [60, 120, 144, 240];
 let state = null;
 
 async function post(path, body = {}) {
@@ -83,6 +83,25 @@ function renderRequests() {
   }
 }
 
+/** Pedidos de teclado e mouse aparecem junto dos pedidos de entrada: mesma urgência, mesmo lugar. */
+function renderTypingRequests() {
+  for (const s of state.sessions.filter((s) => s.typing === "asked")) {
+    const el = document.createElement("div");
+    el.className = "request";
+    el.innerHTML = `
+      <div><strong>${escapeHtml(s.guest_name)} quer usar teclado e mouse</strong>
+        <p>Ele vai poder mexer em tudo o que você está mostrando.</p></div>
+      <div class="actions">
+        <button class="btn btn-success btn-lg">Liberar</button>
+        <button class="btn btn-secondary btn-lg">Agora não</button>
+      </div>`;
+    const [yes, no] = el.querySelectorAll("button");
+    yes.addEventListener("click", () => post(`/api/sessions/${s.id}/typing/true`));
+    no.addEventListener("click", () => post(`/api/sessions/${s.id}/typing/false`));
+    $("requests").appendChild(el);
+  }
+}
+
 function renderPlayers() {
   const box = $("players");
   box.innerHTML = state.sessions.length ? "" : `<p class="note">Ninguém entrou ainda.</p>`;
@@ -94,6 +113,11 @@ function renderPlayers() {
       <div><strong>${escapeHtml(s.guest_name)}</strong><span>${s.connected ? "Jogando" : "Conectando..."}</span></div>
       <button class="btn btn-secondary btn-sm">Tirar</button>`;
     el.querySelector("button").addEventListener("click", () => post(`/api/sessions/${s.id}/stop`));
+    const typing = document.createElement("label");
+    typing.className = "switch typing-switch";
+    typing.innerHTML = `<span>Teclado e mouse</span><input type="checkbox" ${s.typing === "on" ? "checked" : ""} /><i></i>`;
+    typing.querySelector("input").addEventListener("change", (e) => post(`/api/sessions/${s.id}/typing/${e.target.checked}`));
+    el.appendChild(typing);
     box.appendChild(el);
   }
 }
@@ -166,7 +190,10 @@ function renderMedia() {
   const mbps = Math.round(state.bitrate_kbps / 1000);
   const people = Math.max(1, state.sessions.length);
   const notes = [`Usa uns ${mbps * people} Mbps da sua internet de envio${people > 1 ? ` (${people} amigos)` : ""}.`];
-  if (source.hz && source.hz < 119) {
+  if (state.throttle < 1) {
+    notes.unshift("A internet não deu conta, então reduzi a qualidade. Ela volta sozinha quando melhorar.");
+  }
+  if (source.hz && source.hz < media.fps - 1) {
     notes.push(`Sua tela está em ${source.hz} Hz: para valer os ${media.fps} FPS, aumente em Configurações > Tela > Exibição avançada.`);
   }
   $("mediaNote").textContent = media.paused ? "Seus amigos não veem, não ouvem e não controlam nada." : notes.join(" ");
@@ -277,6 +304,7 @@ function connectApp() {
       if (first && state.code) show("host");
       renderCode();
       renderRequests();
+      renderTypingRequests();
       renderPlayers();
       renderSetup();
       renderMedia();

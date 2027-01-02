@@ -19,7 +19,8 @@ pub const SAMPLE_RATE: usize = 48_000;
 pub const CHANNELS: usize = 2;
 /// Blocos de 10 ms: metade do usual em chamadas, para somar menos atraso.
 pub const FRAME: usize = SAMPLE_RATE / 100;
-const BITRATE: i32 = 128_000;
+/// Alto de propósito: perto do vídeo é pouco, e música e efeitos saem sem perda audível.
+const BITRATE: i32 = 320_000;
 /// Faixas combinadas de início com o navegador; cada programa ligado ocupa uma.
 pub const SLOTS: usize = 6;
 
@@ -52,6 +53,7 @@ impl OpusEncoder {
         // SAFETY: `ptr` é um encoder válido e cada pedido recebe um i32, como a API exige.
         unsafe {
             unsafe_libopus::opus_encoder_ctl!(ptr, unsafe_libopus::OPUS_SET_BITRATE_REQUEST, BITRATE);
+            unsafe_libopus::opus_encoder_ctl!(ptr, unsafe_libopus::OPUS_SET_COMPLEXITY_REQUEST, 10);
         }
         Ok(Self(ptr))
     }
@@ -354,6 +356,7 @@ fn spawn_capture(
                 Ok(e) => e,
                 Err(e) => return warn!("Som indisponível: {e}"),
             };
+            keep_on_time();
             let mut framer = Framer::new();
             let mut silent = 0u32;
             let mut on_pcm = |pcm: &[f32]| {
@@ -388,6 +391,18 @@ fn spawn_capture(
     }
 }
 
+/// O jogo ocupa o processador, e som atrasado estala: esta thread passa na frente.
+fn keep_on_time() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        // SAFETY: ajuste da própria thread, que passa quase todo o tempo esperando.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    }
+}
+
 fn play_tone(hz: f32, stop: &AtomicBool, on_pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
     let start = Instant::now();
     let mut n = 0usize;
@@ -397,7 +412,8 @@ fn play_tone(hz: f32, stop: &AtomicBool, on_pcm: &mut dyn FnMut(&[f32])) -> Resu
                 // Recomeça a cada segundo: a conta em f32 perderia precisão
                 let t = (i % SAMPLE_RATE) as f32 / SAMPLE_RATE as f32;
                 let v = (t * hz * std::f32::consts::TAU).sin() * 0.2;
-                [v, v]
+                // Um lado mais baixo que o outro: o teste confere que chega em estéreo
+                [v, v * 0.25]
             })
             .collect();
         on_pcm(&block);
@@ -521,7 +537,7 @@ mod tests {
             assert_eq!(err, 0);
             for block in pcm.chunks(FRAME * 2) {
                 let data = enc.encode(block).unwrap();
-                assert!(data.len() > 20 && data.len() < 400, "{} bytes", data.len());
+                assert!(data.len() > 20 && data.len() < 700, "{} bytes", data.len());
                 let mut out = vec![0f32; FRAME * 2];
                 let n = unsafe_libopus::opus_decode_float(
                     dec,

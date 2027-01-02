@@ -3,8 +3,9 @@ use crate::audio::AudioSource;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-/// 120 FPS é o piso do projeto: abaixo disso o controle remoto parece pesado.
-pub const MIN_FPS: u32 = 120;
+/// 60 existe para monitores comuns; o padrão é 120.
+pub const MIN_FPS: u32 = 60;
+pub const DEFAULT_FPS: u32 = 120;
 pub const MAX_FPS: u32 = 240;
 
 #[derive(Debug, Clone)]
@@ -53,7 +54,7 @@ impl AppConfig {
             },
             fps: get("DEIXAJOGAR_FPS")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(MIN_FPS)
+                .unwrap_or(DEFAULT_FPS)
                 .clamp(MIN_FPS, MAX_FPS),
             max_height: 1080,
             reconnect_secs: get("DEIXAJOGAR_RECONNECT_SECS")
@@ -87,8 +88,8 @@ mod tests {
     }
 
     #[test]
-    fn never_goes_below_120_fps() {
+    fn fps_stays_in_range() {
         let fps = |v: &str| AppConfig::from_vars(|k| (k == "DEIXAJOGAR_FPS").then(|| v.to_string())).fps;
-        assert_eq!([fps("60"), fps("144"), fps("999"), fps("x")], [120, 144, 240, 120]);
+        assert_eq!([fps("30"), fps("60"), fps("999"), fps("x")], [60, 60, 240, 120]);
     }
 }

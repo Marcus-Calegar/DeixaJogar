@@ -24,12 +24,15 @@ App de Windows para jogar co-op local à distância. Quem tem o jogo clica em **
 | `src/capture.rs` | FFmpeg: captura, codificadores, reinício, pausa |
 | `src/sources.rs` | Telas, janelas e programas com som (API do Windows) |
 | `src/audio.rs` | Som por programa (WASAPI) em Opus, uma faixa por programa |
+| `src/input.rs` | Teclado e mouse do amigo neste PC |
+| `src/network.rs` | Qualidade conforme a internet de cada amigo |
 | `src/gamepad.rs` | Controles virtuais (ViGEmBus) e vibração |
 | `src/setup.rs` | Baixa e instala FFmpeg e driver |
 | `src/api.rs` + `src/security.rs` | Ponte local entre a janela e o motor |
 | `web/index.html`, `web/app.js` | Telas: início, mostrar e entrar |
 | `web/play.html`, `web/player.js` | Partida, do lado de quem entra |
 | `web/room.js` | A sala, do lado de quem entra (espelho de `room.rs` e `mqtt.rs`) |
+| `web/keyboard.js` | Captura do teclado e mouse de quem joga |
 | `web/gamepad.js`, `web/pad-setup.js` | Leitura de controles e assistente |
 | `web/scene.js` | Cena 3D |
 | `tests/e2e/run.mjs` | Ponta a ponta com vídeo sintético (Linux) |
@@ -39,7 +42,7 @@ App de Windows para jogar co-op local à distância. Quem tem o jogo clica em **
 
 - **Testes primeiro.** Todo defeito corrigido ganha um teste que falha sem a correção.
 - **Nada pessoal no repositório:** nomes, IPs, caminhos de usuário.
-- **120 FPS é o mínimo.** Não ofereça menos.
+- **120 FPS é o padrão.** 60 existe para quem tem monitor comum.
 
 ### Segurança e privacidade
 
@@ -50,7 +53,13 @@ App de Windows para jogar co-op local à distância. Quem tem o jogo clica em **
 - Mostrando uma janela, a tela inteira não pode ser capturada. Com a pausa ligada, nada é (`build_blank_args`).
 - Navegador e apps de conversa começam sem som (`is_private_sound`).
 
+- **Teclado e mouse** começam desligados, só o dono do PC libera, e a permissão é conferida a cada evento. Ao sair, cair, pausar ou perder a permissão, tudo é solto. Mostrando uma janela, nada é digitado em outra.
+
 ### Cuidados técnicos
+
+- **Entrada do vídeo com espaço de sobra** (`open_video_socket`). O padrão do Windows é 64 KB e cada quadro completo passa disso: a imagem sumia com o som tocando.
+- **O app só fecha com certeza** (`window::is_abandoned`). Toda página precisa ficar ligada a `/ws/app`.
+- **Reinício da captura repete a mesma combinação.** Um tropeço ao trocar de tela cheia não pode jogar a partida para o processador.
 
 - **RTP contínuo:** vídeo passa por `RtpContinuity` e som por `LaneClock`. Numeração que volta atrás congela o navegador.
 - **Exibição imediata:** extensão `playout-delay` em zero. Som em elementos separados do vídeo, senão o navegador atrasa a imagem para sincronizar.

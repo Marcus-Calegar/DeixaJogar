@@ -2,6 +2,8 @@ use crate::audio::{AppSound, AudioHub};
 use crate::capture::{CaptureSettings, VideoPipeline};
 use crate::config::AppConfig;
 use crate::gamepad::{GamepadPacket, VirtualGamepadController, MAX_PADS};
+use crate::input::RemoteInput;
+use crate::network::{Report, Throttle};
 use crate::room::Room;
 use crate::setup::{Part, SetupState, Status};
 use crate::sources::{self, Kind, Source};
@@ -27,6 +29,17 @@ pub struct ActiveSessionInfo {
     pub connected: bool,
     /// Número do controle no jogo: 2, 3 ou 4.
     pub controller: usize,
+    pub typing: Typing,
+}
+
+/// Teclado e mouse do amigo: desligado até o dono do PC liberar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Typing {
+    #[default]
+    Off,
+    Asked,
+    On,
 }
 
 impl ActiveSessionInfo {
@@ -95,6 +108,8 @@ pub struct Snapshot {
     pub sessions: Vec<ActiveSessionInfo>,
     pub media: MediaState,
     pub bitrate_kbps: u32,
+    /// Menos que 1: a internet de alguém não deu conta e a qualidade foi reduzida.
+    pub throttle: f64,
     pub sounds: Vec<AppSound>,
     pub setup: SetupState,
 }
@@ -127,6 +142,9 @@ pub struct AppState {
     pub media: watch::Sender<MediaState>,
     pub setup: watch::Sender<SetupState>,
     pub ffmpeg: StdMutex<Option<PathBuf>>,
+    pub input: RemoteInput,
+    typing: [AtomicBool; MAX_PADS],
+    throttle: StdMutex<Throttle>,
     next_connection: AtomicU64,
     /// Conexão que manda em cada controle agora (0 = nenhuma).
     current: [AtomicU64; MAX_PADS],
@@ -141,6 +159,7 @@ impl AppState {
             max_height: config.max_height,
             source: main_screen(),
         });
+        let input = RemoteInput::new(media.borrow().source.clone());
         let (setup, _) = watch::channel(SetupState {
             video: Status::Ready,
             controller: Status::Ready,
@@ -157,6 +176,9 @@ impl AppState {
             gamepad,
             capture: Arc::default(),
             audio: AudioHub::new(config.audio),
+            input,
+            typing: Default::default(),
+            throttle: StdMutex::default(),
             media,
             setup,
             ffmpeg: StdMutex::new(None),
@@ -172,7 +194,8 @@ impl AppState {
             online: self.online.load(Ordering::SeqCst),
             requests: self.requests.read().await.clone(),
             sessions: self.sessions_info().await,
-            bitrate_kbps: self.media.borrow().bitrate_kbps(),
+            bitrate_kbps: self.bitrate_kbps(),
+            throttle: self.throttle.lock().unwrap().factor(),
             media: self.media.borrow().clone(),
             sounds: self.audio.apps.borrow().clone(),
             setup: self.setup.borrow().clone(),
@@ -247,6 +270,7 @@ impl AppState {
             guest_name: request.name,
             connected: false,
             controller: 0, // definido pela vaga
+            typing: Typing::Off,
         };
         let info = self.start_session(info).await.ok_or("A sala está cheia.")?;
         self.reply(guest, json!({"type": "accepted", "token": info.token}));
@@ -385,6 +409,7 @@ impl AppState {
             s.last_dropped = id;
             self.current[s.info.slot()].store(0, Ordering::SeqCst);
             self.gamepad.neutralize(s.info.slot());
+            self.input.release(s.info.slot());
         }
         self.emit().await;
 
@@ -427,6 +452,7 @@ impl AppState {
                 // Solta e despluga o controle antes de qualquer espera
                 self.current[s.info.slot()].store(0, Ordering::SeqCst);
                 self.gamepad.unplug(s.info.slot());
+                self.stop_typing(s.info.slot());
             }
             stopped
         };
@@ -464,6 +490,69 @@ impl AppState {
         true
     }
 
+    // ---------------------------------------------------------------- teclado e mouse
+
+    pub fn can_type(&self, slot: usize) -> bool {
+        self.typing[slot].load(Ordering::SeqCst)
+    }
+
+    fn stop_typing(&self, slot: usize) {
+        self.typing[slot].store(false, Ordering::SeqCst);
+        self.input.release(slot);
+    }
+
+    /// O amigo pediu. Só vira aviso na tela do dono; nada é liberado aqui.
+    pub async fn ask_typing(&self, token: &str) {
+        let mut name = None;
+        for s in self.sessions.write().await.iter_mut() {
+            if s.info.token == token && s.info.typing == Typing::Off {
+                s.info.typing = Typing::Asked;
+                name = Some(s.info.guest_name.clone());
+            }
+        }
+        if let Some(name) = name {
+            self.notify_request(&name);
+            self.emit().await;
+        }
+    }
+
+    pub async fn set_typing(&self, session_id: &str, on: bool) {
+        for s in self.sessions.write().await.iter_mut().filter(|s| s.info.id == session_id) {
+            s.info.typing = if on { Typing::On } else { Typing::Off };
+            if on {
+                self.typing[s.info.slot()].store(true, Ordering::SeqCst);
+            } else {
+                self.stop_typing(s.info.slot());
+            }
+            self.reply(&s.info.guest, json!({"type": "input", "on": on}));
+        }
+        self.emit().await;
+    }
+
+    // ---------------------------------------------------------------- qualidade conforme a internet
+
+    fn bitrate_kbps(&self) -> u32 {
+        let full = self.media.borrow().bitrate_kbps() as f64;
+        (full * self.throttle.lock().unwrap().factor()).max(2_000.0) as u32
+    }
+
+    pub async fn network_report(&self, slot: usize, report: Report) {
+        if self.media.borrow().paused {
+            return;
+        }
+        let changed = self.throttle.lock().unwrap().hear(slot, report, std::time::Instant::now());
+        if !changed {
+            return;
+        }
+        let kbps = self.bitrate_kbps();
+        tracing::info!("Internet: vídeo agora em {} Mbps.", kbps / 1000);
+        let settings = self.capture_settings();
+        if let Some(pipeline) = self.capture.lock().await.as_ref() {
+            pipeline.reconfigure(|s| *s = settings).await;
+        }
+        self.emit().await;
+    }
+
     pub fn capture_settings(&self) -> CaptureSettings {
         let m = self.media.borrow();
         CaptureSettings {
@@ -472,7 +561,7 @@ impl AppState {
                 |p| p.to_string_lossy().into_owned(),
             ),
             fps: m.fps,
-            bitrate: format!("{}k", m.bitrate_kbps()),
+            bitrate: format!("{}k", self.bitrate_kbps()),
             source: m.source.clone(),
             max_height: m.max_height,
             blank: m.paused,
@@ -520,6 +609,8 @@ impl AppState {
 
         self.audio.set_muted(after.paused || !after.audio);
         if before.source != after.source {
+            self.input.aim(after.source.clone());
+            self.throttle.lock().unwrap().restart();
             let window = after.source.kind == Kind::Window;
             self.audio.follow(window.then(|| after.source.exe.clone()));
             self.refresh_sounds().await;
@@ -527,6 +618,7 @@ impl AppState {
         if after.paused {
             for slot in 0..MAX_PADS {
                 self.gamepad.neutralize(slot);
+                self.input.release(slot);
             }
         }
         let picture = |m: &MediaState| (m.paused, m.fps, m.source.clone(), m.max_height);
@@ -573,6 +665,7 @@ mod tests {
                 guest_name: "Ana".into(),
                 connected: false,
                 controller: 0,
+                typing: Typing::Off,
             })
             .await
             .expect("há vaga");
@@ -642,6 +735,7 @@ mod tests {
             guest_name: name.into(),
             connected: false,
             controller: 0,
+            typing: Typing::Off,
         }
     }
 
@@ -719,5 +813,22 @@ mod tests {
         assert!(m(720, 120) < 12_000 && m(720, 120) > 8_000);
         assert!(m(1440, 120) > 28_000 && m(0, 120) > m(1440, 120));
         assert!(m(1080, 240) > 28_000 && m(1080, 240) < 40_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typing_needs_the_owner_and_ends_with_the_seat() {
+        let state = state_with_session(60).await;
+        let mut replies = state.decisions.subscribe();
+        assert!(!state.can_type(0));
+        state.ask_typing("outro token").await;
+        assert_eq!(state.sessions_info().await[0].typing, Typing::Off);
+        state.ask_typing("token-secreto").await;
+        assert_eq!(state.sessions_info().await[0].typing, Typing::Asked);
+        assert!(!state.can_type(0), "pedir não libera");
+        state.set_typing("s1", true).await;
+        assert!(state.can_type(0) && !state.can_type(1));
+        assert_eq!(replies.recv().await.unwrap().1, json!({"type": "input", "on": true}));
+        state.stop_session("s1", "fim").await;
+        assert!(!state.can_type(0), "a vaga seguinte não herda a permissão");
     }
 }

@@ -28,7 +28,8 @@ const soundAll = document.getElementById("soundAll");
 const leaveBtn = document.getElementById("leaveBtn");
 
 const CONNECT_LIMIT_MS = 15000; // negociar WebRTC
-const FRAME_LIMIT_MS = 8000; // sem quadro novo depois de conectado
+const FRAME_LIMIT_MS = 8000; // sem quadro novo: avisa
+const FRAME_RETRY_MS = 3000; // sem quadro novo: refaz a conexão por trás, sem esperar clique
 const DISCONNECTED_LIMIT_MS = 4000; // tolerância a oscilação curta antes de refazer a conexão
 const INPUT_POLL_MS = 4; // ler o controle 250x por segundo, sem esperar o próximo quadro da tela
 const INPUT_REPEAT_MS = 8; // logo após uma mudança, repete para uma perda na rede não custar 50 ms
@@ -40,6 +41,7 @@ let link = null; // recados pela sala
 let offerId = null;
 let offerTimer = null;
 let onAnswer = null;
+let reportChannel = null;
 let pc = null;
 let dc = null;
 let latency = null; // { rtt, buffer, decode } em ms
@@ -68,6 +70,7 @@ let disconnectedTimer = null;
 let statsTimer = null;
 let framesDecoded = 0;
 let lastFrameAt = 0;
+let recoveries = 0; // refeitas seguidas sem a imagem voltar
 
 // Reconexão automática
 let reconnectTimer = null;
@@ -378,24 +381,45 @@ function retryNow() {
 
 function checkFrames(decoded) {
   const now = performance.now();
+  const quiet = now - lastFrameAt;
   if (decoded > framesDecoded) {
     framesDecoded = decoded;
     lastFrameAt = now;
-    if (!needsTap && !paused) hideOverlay();
+    recoveries = 0;
     stalled = false;
-  } else if (
-    !stalled && !paused && !document.hidden &&
-    // Uma janela parada não gera quadros: silêncio só é defeito se a captura caiu ou é das que não param
-    (capture.down || capture.steady || framesDecoded === 0) &&
-    now - lastFrameAt > (capture.down ? 1500 : FRAME_LIMIT_MS)
-  ) {
-    stalled = true;
-    showOverlay(
-      framesDecoded > 0 ? "A imagem parou" : "Conectado, mas sem vídeo",
-      "O PC do seu amigo está tentando recuperar a tela. Volta sozinho.",
-      { showRetry: true }
-    );
+    if (!needsTap && !paused) hideOverlay();
+    return;
   }
+  if (paused || document.hidden) return;
+  if (capture.minimized) {
+    showOverlay("O jogo está minimizado", "Assim que seu amigo abrir de novo, a imagem volta.");
+    return;
+  }
+  // Uma janela parada não gera quadros: silêncio só é defeito se a captura caiu ou é das que não param
+  if (!capture.down && !capture.steady && framesDecoded > 0) return;
+  // O último quadro continua na tela enquanto tenta; refazer só ajuda se a captura está de pé
+  if (!capture.down && quiet > FRAME_RETRY_MS && recoveries < 3) {
+    recoveries += 1;
+    console.warn(`Imagem parada há ${Math.round(quiet)} ms: refazendo a conexão.`);
+    startWebRTC();
+    return;
+  }
+  if (!stalled && quiet > FRAME_LIMIT_MS) {
+    stalled = true;
+    showOverlay("A imagem parou", "O PC do seu amigo está tentando recuperar a tela. Volta sozinho.", { showRetry: true });
+  }
+}
+
+/** Conta ao outro PC como a imagem está chegando, para ele ajustar a qualidade à internet. */
+let lastReport = null;
+function reportNetwork(inbound) {
+  const prev = lastReport?.id === inbound.id ? lastReport : null;
+  lastReport = inbound;
+  if (!prev || document.hidden || reportChannel?.readyState !== "open") return;
+  const since = (k) => Math.max(0, (inbound[k] || 0) - (prev[k] || 0));
+  reportChannel.send(
+    JSON.stringify({ received: since("packetsReceived"), lost: since("packetsLost"), decoded: since("framesDecoded") })
+  );
 }
 
 /** Espera os endereços deste PC. Param de chegar por um instante: segue, sem esperar o aviso final. */
@@ -410,6 +434,13 @@ function gathered(peer) {
       else quiet = setTimeout(resolve, candidate.type === "srflx" ? 120 : link.servers.stun.length ? 700 : 120);
     };
   });
+}
+
+/** Sem pedir, o navegador junta os dois lados do som em um só. */
+function stereo(offer) {
+  const opus = /a=rtpmap:(\d+) opus\/48000/i.exec(offer.sdp)?.[1];
+  const sdp = offer.sdp.replaceAll(new RegExp(`(a=fmtp:${opus} [^\\r\\n]*)`, "g"), "$1;stereo=1;sprop-stereo=1;maxaveragebitrate=510000");
+  return { type: offer.type, sdp };
 }
 
 async function startWebRTC() {
@@ -427,6 +458,14 @@ async function startWebRTC() {
   dc.onopen = () => {
     lastSentJson = "";
   };
+  reportChannel = peer.createDataChannel("report");
+  RemoteKeyboard.attach(
+    {
+      reliable: peer.createDataChannel("input"),
+      fast: peer.createDataChannel("mouse", { ordered: false, maxRetransmits: 0 }),
+    },
+    () => link.send({ type: "ask_input", token: seat.token })
+  );
   dc.onmessage = (event) => {
     try {
       const { rumble } = JSON.parse(event.data);
@@ -436,7 +475,10 @@ async function startWebRTC() {
 
   peer.ontrack = (event) => {
     if (event.track.kind === "video") {
-      remoteVideo.srcObject = event.streams[0] || new MediaStream([event.track]);
+      const incoming = event.streams[0] || new MediaStream([event.track]);
+      // Na recuperação, o último quadro fica na tela até o primeiro da conexão nova
+      if (remoteVideo.srcObject && recoveries > 0) event.track.addEventListener("unmute", () => (remoteVideo.srcObject = incoming), { once: true });
+      else remoteVideo.srcObject = incoming;
       // Mesmo pedido da extensão playout-delay, para navegadores que não a usam
       if ("jitterBufferTarget" in event.receiver) event.receiver.jitterBufferTarget = 0;
       else if ("playoutDelayHint" in event.receiver) event.receiver.playoutDelayHint = 0;
@@ -444,6 +486,8 @@ async function startWebRTC() {
     } else {
       // Elementos separados: junto do vídeo, o navegador atrasaria a imagem para sincronizar
       const lane = audio.indexOf(event.transceiver);
+      // Folga pequena contra estalos: a rede nunca entrega no ritmo perfeito
+      if ("jitterBufferTarget" in event.receiver) event.receiver.jitterBufferTarget = 40;
       lanes[lane].srcObject = new MediaStream([event.track]);
       updateSound();
     }
@@ -458,7 +502,7 @@ async function startWebRTC() {
       reconnectSince = null;
       reconnectTries = 0;
       lastFrameAt = performance.now();
-      if (framesDecoded === 0 && !needsTap && !paused) showOverlay("Quase lá...", "");
+      if (framesDecoded === 0 && !needsTap && !paused && recoveries === 0) showOverlay("Quase lá...", "");
       clearInterval(statsTimer);
       statsTimer = setInterval(collectStats, 1000);
     } else if (peer.connectionState === "failed") {
@@ -471,7 +515,7 @@ async function startWebRTC() {
 
   try {
     const ready = gathered(peer);
-    await peer.setLocalDescription(await peer.createOffer());
+    await peer.setLocalDescription(stereo(await peer.createOffer()));
     await ready;
   } catch (err) {
     console.warn("Erro ao preparar a conexão:", err);
@@ -499,6 +543,8 @@ function onRoomMessage(msg) {
     onAnswer?.(msg.sdp).catch((err) => connectionLost(String(err)));
   } else if (msg.type === "encoder_info") {
     encoderText.textContent = msg.encoder;
+  } else if (msg.type === "input") {
+    RemoteKeyboard.setAllowed(msg.on);
   } else if (msg.type === "capture") {
     capture = msg;
   } else if (msg.type === "sounds") {
@@ -559,6 +605,7 @@ async function collectStats() {
       previousStats = inbound;
     }
     updateMetrics();
+    if (inbound) reportNetwork(inbound);
     checkFrames(decoded);
   } catch (err) {
     console.warn("Erro ao coletar stats WebRTC:", err);
@@ -683,6 +730,14 @@ window.addEventListener("online", () => {
 });
 
 setInterval(sendInput, INPUT_POLL_MS);
+// Mantém o app deste PC ciente de que a tela de jogo está aberta. Sem isto ele se achava abandonado
+// e fechava no meio da partida.
+function stayPresent() {
+  const ws = new WebSocket(`ws://${location.host}/ws/app`);
+  ws.onclose = () => setTimeout(stayPresent, 1500);
+}
+if (["127.0.0.1", "localhost"].includes(location.hostname)) stayPresent();
+
 if (!seat) {
   location.replace("index.html");
 } else {

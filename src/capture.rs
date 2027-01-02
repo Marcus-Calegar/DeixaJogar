@@ -1,14 +1,14 @@
 use std::process::Stdio;
-use crate::sources::{Kind, Source};
+use crate::sources::{self, Kind, Presence, Source};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::process::{Child, Command};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use webrtc::rtp::extension::HeaderExtension;
@@ -27,6 +27,7 @@ pub struct VideoPipeline {
     shared: Arc<Shared>,
     monitor_task: Mutex<Option<JoinHandle<()>>>,
     forward_task: Mutex<Option<JoinHandle<()>>>,
+    send_task: Mutex<Option<JoinHandle<()>>>,
     tracks: Arc<RwLock<Vec<Arc<TrackLocalStaticRTP>>>>,
     encoder: StdMutex<Encoder>,
 }
@@ -39,6 +40,9 @@ struct Shared {
     /// Fechado, nenhum pacote passa. Impede que quadros antigos escapem durante uma pausa.
     gate_closed: AtomicBool,
     packets: AtomicU64,
+    kbps: AtomicU64,
+    /// Combinação que funcionou: reinícios não caem para uma pior por um tropeço passageiro.
+    attempt: StdMutex<Option<(Grab, Encoder)>>,
     last_packet: StdMutex<Instant>,
     health: watch::Sender<Health>,
 }
@@ -48,6 +52,8 @@ struct Shared {
 pub struct Health {
     pub down: bool,
     pub steady: bool,
+    /// A janela mostrada está minimizada: não há imagem para enviar.
+    pub minimized: bool,
 }
 
 /// Primeira combinação que vale tentar: as que já falharam neste PC não são tentadas de novo.
@@ -55,23 +61,48 @@ static FIRST_ATTEMPT: AtomicUsize = AtomicUsize::new(0);
 
 impl Shared {
     async fn spawn(&self) -> Result<(Child, Encoder), String> {
-        let cfg = self.settings.lock().unwrap().clone();
+        let cfg = {
+            let mut cfg = self.settings.lock().unwrap();
+            if !cfg.blank && sources::presence(&cfg.source) == Presence::Gone {
+                if let Some(new) = sources::replacement(&cfg.source, &sources::sources()) {
+                    info!("O jogo trocou de janela; acompanhando a nova.");
+                    cfg.source = new;
+                }
+            }
+            cfg.clone()
+        };
+        self.kbps.store(cfg.bitrate.trim_end_matches('k').parse().unwrap_or(20_000), Ordering::Relaxed);
         let steady = is_steady(&cfg);
-        let first = if cfg.blank { ATTEMPTS.len() - 1 } else { FIRST_ATTEMPT.load(Ordering::SeqCst) };
+        let known = *self.attempt.lock().unwrap();
+        let attempts: Vec<_> = match known {
+            _ if cfg.blank => vec![ATTEMPTS[ATTEMPTS.len() - 1]],
+            // Trocar de tela cheia derruba a captura por um instante. Insistir na mesma combinação:
+            // trocar aqui deixaria o resto da partida no processador ou na captura antiga
+            Some(works) => vec![works],
+            None => ATTEMPTS[FIRST_ATTEMPT.load(Ordering::SeqCst)..].to_vec(),
+        };
         let mut errors = Vec::new();
-        for (i, attempt) in ATTEMPTS.into_iter().enumerate().skip(first) {
+        for attempt in attempts {
             match self.spawn_with(attempt, &cfg).await {
                 Ok(child) => {
                     if !cfg.blank {
+                        *self.attempt.lock().unwrap() = Some(attempt);
+                        let i = ATTEMPTS.iter().position(|a| *a == attempt).unwrap_or(0);
                         FIRST_ATTEMPT.store(i, Ordering::SeqCst);
                     }
-                    self.health.send_replace(Health { down: false, steady });
+                    self.health.send_modify(|h| {
+                        h.down = false;
+                        h.steady = steady;
+                    });
                     return Ok((child, attempt.1));
                 }
                 Err(e) => errors.push(format!("{attempt:?}: {e}")),
             }
         }
-        self.health.send_replace(Health { down: true, steady });
+        self.health.send_modify(|h| {
+            h.down = true;
+            h.steady = steady;
+        });
         Err(format!("O vídeo não iniciou ({})", errors.join("; ")))
     }
 
@@ -147,7 +178,7 @@ pub struct CaptureSettings {
     pub blank: bool,
 }
 
-/// Limita quanto um quadro grande pode estourar o bitrate: 100 ms de vídeo. Quadros-chave enormes
+/// Limita quanto um quadro grande pode estourar o bitrate: 40 ms de vídeo. Quadros-chave enormes
 /// formam fila na rede e viram atraso visível. Formatos fora de `6000k`/`6M` passam como estão.
 fn burst_limit(bitrate: &str) -> String {
     let (digits, kilo) = match bitrate.trim_end_matches(['k', 'K', 'm', 'M']) {
@@ -156,7 +187,7 @@ fn burst_limit(bitrate: &str) -> String {
         d => (d, 0.001),
     };
     match digits.parse::<f64>() {
-        Ok(v) if v > 0.0 => format!("{}k", (v * kilo / 10.0).ceil().max(1.0)),
+        Ok(v) if v > 0.0 => format!("{}k", (v * kilo / 25.0).ceil().max(1.0)),
         _ => bitrate.to_string(),
     }
 }
@@ -200,7 +231,7 @@ impl Encoder {
 
     fn args(self) -> &'static str {
         match self {
-            Encoder::Nvidia => "-c:v h264_nvenc -preset p1 -tune ull -profile:v baseline -rc cbr -delay 0 -zerolatency 1",
+            Encoder::Nvidia => "-c:v h264_nvenc -preset p1 -tune ull -profile:v baseline -rc cbr -delay 0 -zerolatency 1 -forced-idr 1",
             Encoder::Amd => "-c:v h264_amf -usage ultralowlatency -quality speed -profile:v constrained_baseline -rc cbr",
             Encoder::Intel => "-c:v h264_qsv -preset veryfast -profile:v baseline -async_depth 1",
             Encoder::Cpu => "-pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline",
@@ -275,7 +306,7 @@ pub fn build_ffmpeg_args(
     let gop = cfg.fps / 2; // meio segundo para se recuperar de uma perda
     let (bitrate, bufsize) = (&cfg.bitrate, burst_limit(&cfg.bitrate));
     let tail = format!(
-        "{} -b:v {bitrate} -maxrate {bitrate} -bufsize {bufsize} -g {gop} -bf 0 \
+        "{} -b:v {bitrate} -maxrate {bitrate} -bufsize {bufsize} -g {gop} -force_key_frames expr:gte(t,n_forced*0.5) -bf 0 \
          -fps_mode passthrough -flush_packets 1 -f rtp rtp://127.0.0.1:{port}?pkt_size=1200",
         encoder.args()
     );
@@ -312,6 +343,53 @@ pub fn thumbnail_args(source: &Source, grab: Grab) -> Vec<String> {
         .collect()
 }
 
+/// Entrada do vídeo que vem do FFmpeg. Um quadro completo chega de uma vez, com dezenas de pacotes, e
+/// o espaço padrão do Windows (64 KB) não comporta: o excesso sumia e a imagem do amigo apagava.
+fn open_video_socket() -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    // O sistema pode dar menos que o pedido; vale o maior que aceitar
+    for size in [16 << 20, 8 << 20, 4 << 20, 1 << 20] {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Espalha os pacotes de um quadro grande por alguns milissegundos. Todos de uma vez lotam a fila do
+/// roteador, que descarta o excesso. Quadros comuns passam sem espera nenhuma.
+struct Pacer {
+    bytes_per_ms: f64,
+    budget: f64,
+    at: Instant,
+}
+
+impl Pacer {
+    /// Tanto pode sair de uma vez, sem espera.
+    const BURST: f64 = 24_000.0;
+
+    fn new() -> Self {
+        Self { bytes_per_ms: 1.0, budget: Self::BURST, at: Instant::now() }
+    }
+
+    /// Quanto esperar antes de enviar `bytes`.
+    fn wait(&mut self, bytes: usize, bitrate_kbps: f64, now: Instant) -> Duration {
+        // 5x a média: um quadro completo leva poucos milissegundos a mais
+        self.bytes_per_ms = (bitrate_kbps * 5.0 / 8.0).max(1000.0);
+        let passed = now.saturating_duration_since(self.at).as_secs_f64() * 1000.0;
+        self.at = now;
+        self.budget = (self.budget + passed * self.bytes_per_ms).min(Self::BURST) - bytes as f64;
+        if self.budget >= 0.0 {
+            return Duration::ZERO;
+        }
+        // O relógio só acorda a cada 1 ms: abaixo disso, acumula para a próxima
+        let ms = -self.budget / self.bytes_per_ms;
+        if ms < 1.0 { Duration::ZERO } else { Duration::from_secs_f64(ms / 1000.0) }
+    }
+}
+
 /// Imagem neutra da pausa. Não cita `ddagrab`: com a pausa ligada a tela não é lida.
 pub fn build_blank_args(port: u16) -> Vec<String> {
     let dest = format!("rtp://127.0.0.1:{port}?pkt_size=1200");
@@ -326,9 +404,7 @@ pub fn build_blank_args(port: u16) -> Vec<String> {
 
 impl VideoPipeline {
     pub async fn start(cfg: CaptureSettings) -> Result<Self, String> {
-        let socket = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Falha ao abrir socket UDP local: {e}"))?;
+        let socket = open_video_socket().map_err(|e| format!("Falha ao abrir socket UDP local: {e}"))?;
         let port = socket
             .local_addr()
             .map_err(|e| format!("Falha ao ler porta UDP: {e}"))?
@@ -337,6 +413,7 @@ impl VideoPipeline {
         let (health, _) = watch::channel(Health {
             down: false,
             steady: true,
+            minimized: false,
         });
         let shared = Arc::new(Shared {
             port,
@@ -344,6 +421,8 @@ impl VideoPipeline {
             swap: Mutex::new(()),
             gate_closed: AtomicBool::new(false),
             packets: AtomicU64::new(0),
+            kbps: AtomicU64::new(0),
+            attempt: StdMutex::new(None),
             last_packet: StdMutex::new(Instant::now()),
             health,
         });
@@ -354,54 +433,52 @@ impl VideoPipeline {
 
         let tracks_forward = Arc::clone(&tracks);
         let shared_forward = Arc::clone(&shared);
+        // Uma tarefa só recebe, para nunca deixar a entrada encher; outra envia, no ritmo certo
+        let (queue_tx, mut queue) = mpsc::unbounded_channel::<Packet>();
         let forward_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            let mut logged_rx = false;
-            let mut logged_tx = false;
             let mut continuity = RtpContinuity::default();
             loop {
-                match socket.recv(&mut buf).await {
-                    Ok(n) if n > 0 => {
-                        if !logged_rx {
-                            info!("Primeiro pacote RTP recebido do FFmpeg ({n} bytes)");
-                            logged_rx = true;
-                        }
-                        shared_forward.packets.fetch_add(1, Ordering::SeqCst);
-                        *shared_forward.last_packet.lock().unwrap() = Instant::now();
-                        if shared_forward.gate_closed.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        continuity.rewrite(&mut buf[..n], Instant::now());
-                        let list = tracks_forward.read().await;
-                        if list.is_empty() {
-                            continue;
-                        }
-                        let Ok(packet) = Packet::unmarshal(&mut &buf[..n]) else {
-                            continue;
-                        };
-                        for track in list.iter() {
-                            match track.write_rtp_with_extensions(&packet, &NO_DELAY).await {
-                                Ok(written) => {
-                                    if !logged_tx && written > 0 {
-                                        info!(
-                                            "Primeiro pacote RTP enviado ao track WebRTC ({written} bytes)"
-                                        );
-                                        logged_tx = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    let msg = err.to_string();
-                                    if !msg.contains("closed") {
-                                        tracing::debug!("Erro ao enviar pacote RTP: {msg}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => {}
+                let n = match socket.recv(&mut buf).await {
+                    Ok(n) => n,
                     Err(e) => {
-                        error!("Erro no socket UDP RTP: {e}");
+                        warn!("Leitura do vídeo falhou: {e}");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                };
+                shared_forward.packets.fetch_add(1, Ordering::SeqCst);
+                *shared_forward.last_packet.lock().unwrap() = Instant::now();
+                if n == 0 || shared_forward.gate_closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                continuity.rewrite(&mut buf[..n], Instant::now());
+                if let Ok(packet) = Packet::unmarshal(&mut &buf[..n]) {
+                    if queue_tx.send(packet).is_err() {
                         break;
+                    }
+                }
+            }
+        });
+        let shared_send = Arc::clone(&shared);
+        let send_task = tokio::spawn(async move {
+            let mut pacer = Pacer::new();
+            while let Some(packet) = queue.recv().await {
+                // Fila longa é atraso: se o envio não acompanha, vale mais soltar tudo
+                if queue.len() < 400 {
+                    let kbps = shared_send.kbps.load(Ordering::Relaxed) as f64;
+                    let wait = pacer.wait(packet.payload.len() + 60, kbps, Instant::now());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+                // Depois de fechar para a pausa, nem o que estava na fila pode sair
+                if shared_send.gate_closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                for track in tracks_forward.read().await.iter() {
+                    if let Err(e) = track.write_rtp_with_extensions(&packet, &NO_DELAY).await {
+                        tracing::debug!("Pacote de vídeo não enviado: {e}");
                     }
                 }
             }
@@ -412,6 +489,7 @@ impl VideoPipeline {
             Ok(started) => started,
             Err(e) => {
                 forward_task.abort();
+                send_task.abort();
                 return Err(e);
             }
         };
@@ -423,7 +501,8 @@ impl VideoPipeline {
         let stop_mon = Arc::clone(&stopping);
         let shared_mon = Arc::clone(&shared);
         let monitor_task = tokio::spawn(async move {
-            let mut backoff_ms = 500u64;
+            let mut backoff_ms = 300u64;
+            let mut failures = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let running = {
@@ -445,9 +524,26 @@ impl VideoPipeline {
                         None => false,
                     }
                 };
-                if running {
-                    backoff_ms = 500;
+                let (minimized, back) = {
+                    let cfg = shared_mon.settings.lock().unwrap();
+                    let now = !cfg.blank && sources::presence(&cfg.source) == Presence::Minimized;
+                    (now, shared_mon.health.borrow().minimized && !now)
+                };
+                shared_mon.health.send_if_modified(|h| {
+                    let changed = h.minimized != minimized;
+                    h.minimized = minimized;
+                    changed
+                });
+                if running && !back {
+                    backoff_ms = 300;
                     continue;
+                }
+                if back {
+                    // Restaurada: recomeça para entregar já um quadro completo
+                    if let Some(mut old) = child_mon.lock().await.take() {
+                        let _ = old.kill().await;
+                    }
+                    backoff_ms = 0;
                 }
 
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -463,9 +559,16 @@ impl VideoPipeline {
                     Ok((new_child, encoder)) => {
                         info!("Captura reiniciada ({}).", encoder.label());
                         *child_mon.lock().await = Some(new_child);
+                        failures = 0;
                     }
                     Err(err) => {
-                        backoff_ms = (backoff_ms * 2).min(4000);
+                        backoff_ms = (backoff_ms.max(300) * 2).min(4000);
+                        failures += 1;
+                        // Muito tempo sem voltar não é tropeço: a placa mudou ou o driver caiu
+                        if failures == 6 {
+                            *shared_mon.attempt.lock().unwrap() = None;
+                            FIRST_ATTEMPT.store(0, Ordering::SeqCst);
+                        }
                         warn!("Reinício falhou: {err}; nova tentativa em {backoff_ms}ms");
                     }
                 }
@@ -477,6 +580,7 @@ impl VideoPipeline {
             stopping,
             monitor_task: Mutex::new(Some(monitor_task)),
             forward_task: Mutex::new(Some(forward_task)),
+            send_task: Mutex::new(Some(send_task)),
             tracks,
             shared,
             encoder: StdMutex::new(encoder),
@@ -540,8 +644,10 @@ impl VideoPipeline {
         if let Some(task) = self.monitor_task.lock().await.take() {
             task.abort();
         }
-        if let Some(task) = self.forward_task.lock().await.take() {
-            task.abort();
+        for task in [&self.forward_task, &self.send_task] {
+            if let Some(task) = task.lock().await.take() {
+                task.abort();
+            }
         }
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
@@ -629,14 +735,48 @@ mod tests {
         for (grab, e) in ATTEMPTS {
             let a = build_ffmpeg_args(5004, (grab, e), &cfg(Kind::Screen, true, 1080, 1080)).join(" ");
             let rate = if grab == Grab::Gpu { "framerate=120" } else { "-framerate 120" };
-            for part in [rate, "-g 60", "-bf 0", "-maxrate 20000k", "-bufsize 2000k", "-fps_mode passthrough"] {
+            for part in [rate, "-g 60", "-bf 0", "-maxrate 20000k", "-bufsize 800k", "-fps_mode passthrough"] {
                 assert!(a.contains(part), "{e:?} sem {part}: {a}");
             }
             assert!(a.ends_with("rtp://127.0.0.1:5004?pkt_size=1200"), "{a}");
             assert_eq!(a.contains("hwdownload"), grab == Grab::Gpu && !e.reads_gpu(), "{a}");
         }
-        assert_eq!(burst_limit("10M"), "1000k");
+        assert_eq!(burst_limit("10M"), "400k");
         assert_eq!(burst_limit("estranho"), "estranho");
+    }
+
+    /// O defeito da tela que sumia: no Windows, o espaço padrão perdia parte de cada quadro completo.
+    #[tokio::test]
+    async fn a_big_frame_arrives_whole() {
+        let ours = open_video_socket().unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..400u16 {
+            let mut p = [0u8; 1200];
+            p[..2].copy_from_slice(&i.to_be_bytes());
+            sender.send_to(&p, ours.local_addr().unwrap()).unwrap();
+        }
+        let mut buf = [0u8; 2048];
+        for i in 0..400u16 {
+            let got = tokio::time::timeout(Duration::from_secs(1), ours.recv(&mut buf)).await;
+            assert!(got.is_ok(), "sumiram {} de 400 pacotes", 400 - i);
+            assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), i);
+        }
+    }
+
+    #[test]
+    fn pacing_spreads_big_frames_and_ignores_normal_ones() {
+        let t = Instant::now();
+        let mut p = Pacer::new();
+        // Quadro comum de 120 FPS a 20 Mbps: uns 21 KB
+        let normal: Duration = (0..18).map(|_| p.wait(1200, 20_000.0, t)).sum();
+        assert_eq!(normal, Duration::ZERO);
+        // Quadro completo de 100 KB, com o relógio andando só nas esperas
+        let (mut p, mut now) = (Pacer::new(), t);
+        for _ in 0..83 {
+            now += p.wait(1200, 20_000.0, now);
+        }
+        let took = now - t;
+        assert!(took > Duration::from_millis(3) && took < Duration::from_millis(9), "{took:?}");
     }
 
     #[test]

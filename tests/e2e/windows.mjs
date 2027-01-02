@@ -1,22 +1,28 @@
 // Ensaio em Windows de verdade: o executável final, download e driver reais, captura real de tela e
 // janela, e os servidores públicos reais. Roda no GitHub Actions (precisa de internet).
 import { execSync, spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { Host, binary, chromium, sleep, until, watching } from "./harness.mjs";
 
 const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
+const typed = join(tmpdir(), "dj-digitado.txt");
+const clicked = join(tmpdir(), "dj-clique.txt");
 // Janela verde que faz o papel do jogo. Sem placa de vídeo, só janelas clássicas são capturáveis.
 const form = `
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
   $f = New-Object Windows.Forms.Form -Property @{ Text='Jogo de Ensaio'; Width=900; Height=640; StartPosition='Manual'; Left=60; Top=60; TopMost=$true }
   $f.BackColor = [Drawing.Color]::FromArgb(0, 200, 0)
   $b = New-Object Windows.Forms.Label -Property @{ Width=60; Height=60 }; $f.Controls.Add($b)
+  $x = New-Object Windows.Forms.TextBox -Property @{ Left=100; Top=10; Width=300 }; $f.Controls.Add($x); $f.ActiveControl = $x
+  $x.Add_TextChanged({ [IO.File]::WriteAllText($env:DJ_TYPED, $x.Text) })
+  $f.Add_MouseDown({ param($s, $e) [IO.File]::WriteAllText($env:DJ_CLICK, "$($e.Button) $([math]::Round($e.X / $f.ClientSize.Width, 2)) $([math]::Round($e.Y / $f.ClientSize.Height, 2))") })
   $n = 0; $t = New-Object Windows.Forms.Timer -Property @{ Interval=15 }
   $t.Add_Tick({ $script:n++; $b.BackColor = [Drawing.Color]::FromArgb(0, 150 + ($script:n % 2) * 40, 0) }); $t.Start()
   [void]$f.ShowDialog()`;
-const game = spawn("powershell", ["-NoProfile", "-STA", "-Command", form], { stdio: "ignore" });
+const game = spawn("powershell", ["-NoProfile", "-STA", "-Command", form], { stdio: "ignore", env: { ...process.env, DJ_TYPED: typed, DJ_CLICK: clicked } });
 await sleep(6000);
 
 const host = await Host.start(browser, 21000, {
@@ -76,6 +82,33 @@ try {
     throw new Error(`cor ${[r, g, b]}`);
   }, 20000);
   step("janela escolhida ao vivo");
+
+  const lost = () => page.evaluate(`(async () => { let v; (await pc.getStats()).forEach((r) => { if (r.type === "inbound-rtp" && r.kind === "video") v = [r.packetsReceived, r.packetsLost]; }); return v; })()`);
+  const [got0, lost0] = await lost();
+  await sleep(6000);
+  const [got1, lost1] = await lost();
+  console.log(`        ${got1 - got0} pacotes, ${lost1 - lost0} perdidos`);
+  assert.equal(lost1 - lost0, 0, "pacotes perdidos dentro do próprio PC");
+  step("vídeo sem perda nenhuma");
+
+  await page.click("#keyboardBtn");
+  await host.panel.locator(".request button", { hasText: "Liberar" }).click();
+  await until("liberado", () => page.evaluate(`document.body.classList.contains("typing")`));
+  const box = await page.locator("#remoteVideo").boundingBox();
+  const size = await page.evaluate("[remoteVideo.videoWidth, remoteVideo.videoHeight]");
+  const scale = Math.min(box.width / size[0], box.height / size[1]);
+  const point = (x, y) => [box.x + box.width / 2 + (x - 0.5) * size[0] * scale, box.y + box.height / 2 + (y - 0.5) * size[1] * scale];
+  await page.mouse.click(...point(0.25, 0.75));
+  const read = (f) => { try { return readFileSync(f, "utf8"); } catch (_) { return ""; } };
+  await until("clique", () => /^Left/.test(read(clicked)), 8000);
+  const [, cx, cy] = read(clicked).replaceAll(",", ".").split(" ").map(Number);
+  assert.ok(Math.abs(cx - 0.25) < 0.03 && Math.abs(cy - 0.75) < 0.03, `clique caiu em ${cx}, ${cy}`);
+  step(`clique cai no lugar certo (${cx}, ${cy})`);
+  await page.keyboard.press("KeyO");
+  await page.keyboard.press("KeyI");
+  await until("texto", () => read(typed) === "oi", 8000).catch((e) => { throw new Error(`${e.message} digitado: "${read(typed)}"`); });
+  step("o que o amigo digita aparece no Windows");
+  await page.keyboard.press("Control+Alt+KeyQ");
 
   const thumb = await fetch(`${host.url}/api/sources/window/${target.id}/thumbnail`);
   assert.equal(thumb.headers.get("content-type"), "image/jpeg");

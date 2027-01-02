@@ -82,6 +82,8 @@
     <div id="mixerList"></div>
   </div>
 
+  <p id="keyboardHint" class="keyboard-hint" hidden>Você está no PC do seu amigo. <b>Ctrl+Alt+Q</b> devolve seu teclado.</p>
+
   <footer class="player-bar">
     <div class="player-stats">
       <span id="rtcBadge" class="badge"><span class="dot"></span> Conectando</span>
@@ -90,6 +92,7 @@
       <span id="encoderText" class="muted"></span>
     </div>
     <div class="player-controls">
+      <button id="keyboardBtn" class="btn btn-secondary btn-sm">Teclado e mouse</button>
       <button id="soundBtn" class="btn btn-secondary btn-sm" aria-expanded="false">Som</button>
       <button id="toggleVPadBtn" class="btn btn-secondary btn-sm">Controle na Tela</button>
       <button id="fullscreenBtn" class="btn btn-secondary btn-sm">Tela Cheia</button>
@@ -99,6 +102,7 @@
 
   <script src="gamepad.js"></script>
   <script src="room.js"></script>
+  <script src="keyboard.js"></script>
   <script src="player.js"></script>
 </body>
 </html>

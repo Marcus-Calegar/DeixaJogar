@@ -19,7 +19,7 @@ for a in "$@"; do
             *hwnd=78*) a="color=c=0xc02020:s=$size:r=$rate$tail" ;;
             *) a="testsrc2=size=$size:rate=$rate$tail" ;;
           esac ;;
-        *) a="testsrc2=size=$size:rate=$rate$tail" ;;
+        *) a="testsrc2=size=$size:rate=$rate${E2E_HEAVY:+,noise=alls=12:allf=t}$tail" ;;
       esac ;;
     -i) args+=(-re) ;;
   esac

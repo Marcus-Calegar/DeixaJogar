@@ -1,5 +1,6 @@
 use crate::audio;
 use crate::capture::Health;
+use crate::input;
 use crate::gamepad::{GamepadMessage, Rumble, SequenceGate};
 use crate::state::{AppState, ConnectionEnd, UiEvent};
 use serde::Serialize;
@@ -169,7 +170,7 @@ fn opus_capability() -> RTCRtpCodecCapability {
         mime_type: MIME_TYPE_OPUS.to_owned(),
         clock_rate: 48000,
         channels: 2,
-        sdp_fmtp_line: "minptime=10;stereo=1;sprop-stereo=1".to_owned(),
+        sdp_fmtp_line: "minptime=10;stereo=1;sprop-stereo=1;maxaveragebitrate=510000".to_owned(),
         rtcp_feedback: vec![],
     }
 }
@@ -211,7 +212,9 @@ pub enum ServerSignal {
     /// Programas que dá para ouvir, pela faixa de som de cada um.
     Sounds { list: Vec<(usize, String)> },
     /// `down`: a captura caiu e está voltando. `steady`: parar de chegar imagem é defeito.
-    Capture { down: bool, steady: bool },
+    Capture { down: bool, steady: bool, minimized: bool },
+    /// Teclado e mouse liberados pelo dono do PC.
+    Input { on: bool },
     SessionEnded { reason: String },
     Replaced,
     Seat { controller: usize },
@@ -301,6 +304,7 @@ pub async fn run_peer(
     let _ = out_tx.send(ServerSignal::Sounds { list: told_sounds.clone() });
 
     let _ = out_tx.send(ServerSignal::Seat { controller: slot + 2 });
+    let _ = out_tx.send(ServerSignal::Input { on: state.can_type(slot) });
     let mut media_rx = state.media.subscribe();
     let mut told_paused = media_rx.borrow_and_update().paused;
     let _ = out_tx.send(ServerSignal::Paused { paused: told_paused });
@@ -328,7 +332,7 @@ pub async fn run_peer(
     }
     if let Some(rx) = health_rx.as_mut() {
         let h = *rx.borrow_and_update();
-        let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady });
+        let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady, minimized: h.minimized });
     }
 
     // DataChannel do controle virtual ("gamepad")
@@ -337,9 +341,11 @@ pub async fn run_peer(
         let label = dc.label().to_owned();
         let state_inner = Arc::clone(&state_dc);
         Box::pin(async move {
-            if label != "gamepad" {
-                debug!("DataChannel ignorado: {label}");
-                return;
+            match label.as_str() {
+                "gamepad" => {}
+                "input" | "mouse" => return serve_input(state_inner, dc, conn_id, slot),
+                "report" => return serve_reports(state_inner, dc, conn_id, slot),
+                _ => return debug!("DataChannel ignorado: {label}"),
             }
             info!("DataChannel 'gamepad' conectado!");
 
@@ -364,6 +370,7 @@ pub async fn run_peer(
                         if !gate.lock().unwrap().accept(seq) {
                             return;
                         }
+                        state_msg.input.alive(slot);
                         state_msg.gamepad.update(slot, packet.clone());
                         // Telemetria throttled (~30 Hz) para o dashboard do host
                         let mut last = last_emit.lock().await;
@@ -425,7 +432,7 @@ pub async fn run_peer(
                 }
             }
             Some(h) = next_health(&mut health_rx) => {
-                let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady });
+                let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady, minimized: h.minimized });
             }
             Ok(()) = media_rx.changed() => {
                 let paused = media_rx.borrow_and_update().paused;
@@ -522,6 +529,55 @@ pub async fn run_peer(
     // Só tem efeito se esta ainda for a conexão corrente: solta os botões e abre o prazo de retorno
     state.detach_connection(conn_id).await;
 
+}
+
+/// Teclado e mouse. "input" chega sempre e em ordem (teclas e cliques); "mouse" é o movimento, que
+/// prefere ser rápido a ser completo.
+fn serve_input(state: Arc<AppState>, dc: Arc<RTCDataChannel>, conn_id: u64, slot: usize) {
+    if dc.label() == "input" {
+        let (state, dc) = (Arc::clone(&state), Arc::clone(&dc));
+        tokio::spawn(async move {
+            let mut told = None;
+            while state.is_current_connection(conn_id) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !state.can_type(slot) {
+                    told = None;
+                    continue;
+                }
+                let visible = input::cursor_visible();
+                if told != Some(visible) && dc.send_text(format!(r#"{{"cursor":{visible}}}"#)).await.is_ok() {
+                    told = Some(visible);
+                }
+            }
+        });
+    }
+    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let state = Arc::clone(&state);
+        Box::pin(async move {
+            // Conferido a cada evento: tirar a permissão vale no mesmo instante
+            if !state.is_current_connection(conn_id) || !state.can_type(slot) || state.media.borrow().paused {
+                return;
+            }
+            match serde_json::from_slice::<input::Event>(&msg.data) {
+                Ok(event) => state.input.send(slot, event),
+                Err(e) => debug!("Entrada ignorada: {e}"),
+            }
+        })
+    }));
+}
+
+/// O navegador do amigo conta, a cada segundo, como a imagem está chegando.
+fn serve_reports(state: Arc<AppState>, dc: Arc<RTCDataChannel>, conn_id: u64, slot: usize) {
+    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let state = Arc::clone(&state);
+        Box::pin(async move {
+            if let Ok(report) = serde_json::from_slice(&msg.data) {
+                if state.is_current_connection(conn_id) {
+                    state.network_report(slot, report).await;
+                }
+            }
+        })
+    }));
 }
 
 async fn next_health(rx: &mut Option<watch::Receiver<Health>>) -> Option<Health> {

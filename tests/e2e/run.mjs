@@ -262,6 +262,33 @@ const tests = {
     await until("só o som do jogo", () => same([440]));
     assert.deepEqual(await names(), ["Jogo de teste"], "navegador e Discord não vazam sozinhos");
 
+    // Estéreo de verdade: no teste, o lado direito toca 4 vezes mais baixo
+    const sides = await page.evaluate(async () => {
+      const ctx = new AudioContext();
+      const split = ctx.createChannelSplitter(2);
+      ctx.createMediaStreamSource(lanes[sounds[0][0]].srcObject).connect(split);
+      const meters = [0, 1].map((i) => {
+        const a = ctx.createAnalyser();
+        split.connect(a, i);
+        return a;
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      return meters.map((m) => {
+        const d = new Float32Array(m.fftSize);
+        m.getFloatTimeDomainData(d);
+        return Math.max(...d.map(Math.abs));
+      });
+    });
+    assert.ok(Math.abs(sides[0] / sides[1] - 4) < 0.6, `lados ${sides}`);
+    // Som limpo: nada precisou ser inventado para tapar buraco
+    const hidden = () =>
+      page.evaluate(`(async () => { let n = 0; (await pc.getStats()).forEach((r) => { if (r.type === "inbound-rtp" && r.kind === "audio") n += (r.concealedSamples || 0) - (r.silentConcealedSamples || 0); }); return n; })()`);
+    const before = await hidden();
+    await sleep(2000);
+    const made = (await hidden()) - before;
+    console.log(`    amostras inventadas em 2 s: ${made} de 96000`);
+    assert.ok(made < 960, `som picotado: ${made}`);
+
     // Quem mostra libera o navegador
     const host = (name) => h.panel.locator(".sound", { hasText: name });
     await host("Google Chrome").click();
@@ -285,6 +312,98 @@ const tests = {
     await until("só o jogo de novo", () => same([440]));
     await h.panel.evaluate(`post("/api/media", { paused: true })`);
     await until("pausa cala tudo", () => same([]), 4000);
+  },
+
+  async "nenhum pacote se perde dentro do PC"(h) {
+    // Sem rede no meio, qualquer perda é defeito nosso. Era o que apagava a imagem com o som tocando
+    const page = await h.play(await h.context());
+    const stats = () =>
+      page.evaluate(`(async () => {
+        let v;
+        (await pc.getStats()).forEach((r) => { if (r.type === "inbound-rtp" && r.kind === "video") v = r; });
+        return { lost: v.packetsLost, got: v.packetsReceived, frames: v.framesDecoded, freezes: v.freezeCount };
+      })()`);
+    await sleep(1500);
+    const a = await stats();
+    await sleep(6000);
+    const b = await stats();
+    const got = b.got - a.got;
+    console.log(`    ${got} pacotes, ${b.lost - a.lost} perdidos, ${((b.frames - a.frames) / 6).toFixed(0)} FPS, ${b.freezes - a.freezes} travadas`);
+    assert.ok(got > 5000, "o teste precisa de vídeo pesado");
+    assert.equal(b.lost - a.lost, 0);
+    assert.equal(b.freezes - a.freezes, 0);
+  },
+
+  async "imagem que trava volta sozinha, sem clique"(h) {
+    const page = await h.play(await h.context());
+    const children = execSync(`pgrep -P ${h.proc.pid}`).toString().trim().split("\n").map(Number);
+    await page.evaluate(`window.seen = new Set(); setInterval(() => overlayMsg.classList.contains("hidden") || seen.add(overlayTitle.textContent), 50)`);
+    for (const pid of children) process.kill(pid, "SIGSTOP");
+    await sleep(5000);
+    // A recuperação pode já ter trocado a captura travada por outra
+    for (const pid of children) try { process.kill(pid, "SIGCONT"); } catch (_) {}
+    await until("imagem de volta", () => watching(page), 8000);
+    assert.deepEqual(await page.evaluate("[...seen]"), [], "nada pode cobrir a imagem num tropeço curto");
+  },
+
+  async "jogo minimizado avisa e volta"(h) {
+    const page = await h.play(await h.context());
+    await h.panel.evaluate(`post("/api/media", { source: ["window", 77] })`);
+    await until("janela", async () => (await h.state()).media.source.id === 77 && (await watching(page)), 15000);
+    writeFileSync(h.env.E2E_WINDOW_FILE, "minimizada");
+    h.killCapture();
+    writeFileSync(h.failFlag, "");
+    await until("aviso", async () => (await overlay(page)) === "O jogo está minimizado", 6000);
+    rmSync(h.failFlag);
+    writeFileSync(h.env.E2E_WINDOW_FILE, "");
+    await until("imagem de volta", () => watching(page), 10000);
+  },
+
+  async "teclado e mouse só depois de liberar, e param na hora"(h) {
+    const page = await h.play(await h.context({ viewport: { width: 1280, height: 800 } }));
+    const inputs = () => h.log.split("\n").filter((l) => l.includes("entrada: ")).map((l) => l.split("entrada: ")[1]);
+    await page.keyboard.press("KeyA");
+    await page.evaluate(`link.send({ type: "ask_input", token: "inventado" })`);
+    await sleep(400);
+    assert.deepEqual(inputs(), [], "sem permissão nada passa");
+    assert.equal(await h.panel.locator(".request").count(), 0);
+
+    await page.click("#keyboardBtn");
+    await h.panel.locator(".request", { hasText: "Ana quer usar teclado e mouse" }).locator("button", { hasText: "Liberar" }).click();
+    await until("liberado", () => page.evaluate(`document.body.classList.contains("typing")`));
+    await page.keyboard.down("Shift");
+    await page.keyboard.press("KeyA");
+    await page.keyboard.up("Shift");
+    await until("teclas", () => inputs().length >= 4);
+    assert.deepEqual(inputs().slice(0, 4), ["tecla 0x2a false true", "tecla 0x1e false true", "tecla 0x1e false false", "tecla 0x2a false false"]);
+
+    // Centro da imagem, seja qual for o tamanho das faixas pretas
+    const box = await page.locator("#remoteVideo").boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: "right" });
+    await page.mouse.wheel(0, 120);
+    await until("clique e roda", () => inputs().includes("roda 0 120"));
+    assert.ok(inputs().includes("ponto 0.50 0.50") && inputs().includes("botão 2 true") && inputs().includes("botão 2 false"), inputs().join("; "));
+
+    // O dono tira no meio de uma tecla apertada: ela é solta do lado dele
+    await page.keyboard.down("KeyW");
+    await until("W apertado", () => inputs().at(-1) === "tecla 0x11 false true");
+    await h.panel.locator(".typing-switch").click();
+    await until("W solto", () => inputs().at(-1) === "tecla 0x11 false false");
+    const count = inputs().length;
+    await until("avisado", () => page.evaluate(`!document.body.classList.contains("typing")`));
+    await page.keyboard.press("KeyB");
+    await sleep(300);
+    assert.equal(inputs().length, count);
+  },
+
+  async "o app de quem joga sabe que a tela de jogo está aberta"(h) {
+    await h.open();
+    const page = await h.knock(await h.context());
+    const sockets = [];
+    page.on("websocket", (w) => sockets.push(w.url()));
+    await h.accept();
+    await page.waitForURL("**/play.html");
+    await until("presença", () => sockets.some((u) => u.endsWith("/ws/app")));
   },
 
   async "escolher uma janela mostra só ela e o som dela"(h) {
@@ -395,7 +514,7 @@ const tests = {
     assert.ok(fps > (process.env.CI ? 60 : 105), `só ${fps} FPS`);
     await h.panel.click('#resolution button:text("1080p")');
     await until("1080p", () => page.evaluate("remoteVideo.videoHeight === 1080"));
-    assert.deepEqual(await h.panel.locator("#fps button").allTextContents(), ["120", "144", "240"]);
+    assert.deepEqual(await h.panel.locator("#fps button").allTextContents(), ["60", "120", "144", "240"]);
   },
 
   async "3D só liga com placa de vídeo e para quando o jogo começa"(h) {
@@ -454,6 +573,7 @@ const tests = {
   },
 };
 const environments = {
+  "nenhum pacote se perde dentro do PC": { E2E_SCREEN: "1920x1080", E2E_HEAVY: "1" },
   "escolher uma janela mostra só ela e o som dela": { E2E_SCREEN: "2560x1440", DEIXAJOGAR_AUDIO: "tom" },
   // Três vídeos decodificados por software na mesma máquina: tela pequena para caber na CPU
   "três amigos jogam juntos com uma captura só": { E2E_SCREEN: "320x180" },

@@ -82,10 +82,27 @@ pub fn is_private_sound(exe: &str) -> bool {
     PRIVATE.contains(&exe)
 }
 
+/// Situação da janela mostrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Visible,
+    Minimized,
+    Gone,
+}
+
+/// O jogo fechou a janela e abriu outra (do lançador para o jogo, troca de resolução): acha a nova
+/// pelo mesmo programa, preferindo a maior.
+pub fn replacement(old: &Source, list: &[Source]) -> Option<Source> {
+    list.iter()
+        .filter(|s| s.kind == Kind::Window && !s.exe.is_empty() && s.exe == old.exe)
+        .max_by_key(|s| s.width as u64 * s.height as u64)
+        .cloned()
+}
+
 #[cfg(windows)]
-pub use real::{sound_apps, sources};
+pub use real::{area_on_desktop, presence, sound_apps, sources};
 #[cfg(not(windows))]
-pub use fake::{sound_apps, sources};
+pub use fake::{presence, sound_apps, sources};
 
 /// Fora do Windows não há captura: estas fontes fixas permitem testar o resto do app.
 #[cfg(not(windows))]
@@ -113,6 +130,14 @@ mod fake {
         ]
     }
 
+    pub fn presence(source: &Source) -> Presence {
+        let asked = std::env::var("E2E_WINDOW_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok());
+        match asked.as_deref().map(str::trim) {
+            Some("minimizada") if source.kind == Kind::Window => Presence::Minimized,
+            _ => Presence::Visible,
+        }
+    }
+
     pub fn sound_apps() -> Result<Vec<SoundApp>, String> {
         Ok([("jogo.exe", "Jogo de teste", 440), ("chrome.exe", "Google Chrome", 1000), ("discord.exe", "Discord", 2000)]
             .map(|(exe, name, pid)| SoundApp { exe: exe.into(), name: name.into(), pid })
@@ -126,10 +151,10 @@ mod real {
     use std::collections::HashMap;
     use std::mem::{size_of, zeroed};
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        ClientToScreen, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
         HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -137,7 +162,7 @@ mod real {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
     };
 
     fn text(wide: &[u16]) -> String {
@@ -180,6 +205,41 @@ mod real {
             }
         }
         current
+    }
+
+    pub fn presence(source: &Source) -> Presence {
+        if source.kind == Kind::Screen {
+            return Presence::Visible;
+        }
+        let w = source.id as HWND;
+        // SAFETY: consultas por identificador; um inválido só responde "não".
+        unsafe {
+            if IsWindow(w) == 0 {
+                Presence::Gone
+            } else if IsIconic(w) != 0 {
+                Presence::Minimized
+            } else {
+                Presence::Visible
+            }
+        }
+    }
+
+    /// Posição e tamanho atuais, em pixels, no conjunto de todas as telas.
+    pub fn area_on_desktop(source: &Source) -> Option<(i32, i32, i32, i32)> {
+        // SAFETY: estruturas zeradas, com tamanho informado onde a API pede.
+        unsafe {
+            if source.kind == Kind::Window {
+                let w = source.id as HWND;
+                let mut r: RECT = zeroed();
+                let mut corner = POINT { x: 0, y: 0 };
+                let ok = GetClientRect(w, &mut r) != 0 && ClientToScreen(w, &mut corner) != 0;
+                return (ok && r.right > 0).then_some((corner.x, corner.y, r.right, r.bottom));
+            }
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let r = (GetMonitorInfoW(source.id as HMONITOR, &mut info) != 0).then_some(info.rcMonitor)?;
+            Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        }
     }
 
     fn screens() -> Vec<Source> {
@@ -334,6 +394,15 @@ mod tests {
         assert_eq!(friendly_name("ittakestwo.exe", Some("It Takes Two")), "It Takes Two");
         assert_eq!(friendly_name("jogo.exe", None), "Jogo");
         assert!(is_private_sound("discord.exe") && !is_private_sound("jogo.exe"));
+    }
+
+    #[test]
+    fn follows_the_game_to_its_new_window() {
+        let win = |id, exe: &str, width| Source { kind: Kind::Window, id, exe: exe.into(), ..src(width, 720) };
+        let list = [src(1920, 1080), win(1, "outro.exe", 1900), win(2, "jogo.exe", 300), win(3, "jogo.exe", 1280)];
+        assert_eq!(replacement(&win(9, "jogo.exe", 1280), &list).unwrap().id, 3);
+        assert!(replacement(&win(9, "fechado.exe", 1280), &list).is_none());
+        assert!(replacement(&src(1920, 1080), &list).is_none());
     }
 
     /// Roda de verdade no Windows do GitHub.

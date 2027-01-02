@@ -7,7 +7,9 @@ mod audio;
 mod capture;
 mod config;
 mod gamepad;
+mod input;
 mod mqtt;
+mod network;
 mod room;
 mod rtc;
 mod security;
@@ -29,6 +31,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() {
     let config = AppConfig::from_vars(|k| std::env::var(k).ok());
     start_log(&config);
+    window::prepare_windows();
     window::tie_children_to_app();
     // O pós-quântico do aviso exigiria outra biblioteca em C; os recados já têm criptografia própria
     #[allow(deprecated)]
@@ -47,15 +50,13 @@ async fn main() {
     let url = format!("http://{addr}/");
     println!("DeixaJogar em {url}");
     info!("Janela em {url}");
-    if state.config.window {
-        window::open(&url, &state.config.data_dir);
-    }
+    let window = state.config.window.then(|| window::open(&url, &state.config.data_dir)).flatten();
 
     let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::select! {
         result = async { server.await } => result.expect("servidor local"),
         _ = tokio::signal::ctrl_c() => {}
-        _ = window::wait_closed(&state), if state.config.window => {}
+        _ = window::wait_closed(&state, window), if state.config.window => {}
     }
     state.close_room().await;
 }
@@ -80,10 +81,16 @@ fn start_log(config: &AppConfig) {
         EnvFilter::new("info,webrtc=warn,webrtc_ice=error,webrtc_dtls=warn,webrtc_mdns=error")
     });
     let log = tracing_subscriber::fmt().with_env_filter(filter);
-    let file = std::fs::create_dir_all(&config.data_dir)
-        .and_then(|_| std::fs::File::create(config.data_dir.join("registro.txt")));
+    let path = config.data_dir.join("registro.txt");
+    let file = std::fs::create_dir_all(&config.data_dir).and_then(|_| {
+        // O da vez passada fica guardado: quem reabre o app depois de um problema não o apaga
+        let _ = std::fs::rename(&path, config.data_dir.join("registro-anterior.txt"));
+        std::fs::File::create(&path)
+    });
     match file {
         Ok(f) if config.window => log.with_ansi(false).with_writer(std::sync::Mutex::new(f)).init(),
         _ => log.init(),
     }
+    // Sem janela preta, uma quebra não deixaria rastro nenhum
+    std::panic::set_hook(Box::new(|e| tracing::error!("Quebra interna: {e}")));
 }

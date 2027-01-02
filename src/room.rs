@@ -112,6 +112,8 @@ enum GuestMessage {
     Hello { name: String },
     Offer { token: String, offer: String, sdp: String },
     Leave { token: String },
+    /// Pede para usar teclado e mouse.
+    AskInput { token: String },
 }
 
 /// Sala aberta. Soltar o valor fecha a sala e invalida o código.
@@ -264,6 +266,7 @@ async fn serve(
                 let peer = start_peer(&state, &link, guest.clone(), token, offer, sdp);
                 peers.insert(guest, peer);
             }
+            GuestMessage::AskInput { token } => state.ask_typing(&token).await,
             GuestMessage::Leave { token } => {
                 state.leave_by_token(&token).await;
                 state.remove_request(&guest).await;
