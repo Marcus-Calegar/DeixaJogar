@@ -2,8 +2,9 @@
 // janela, e os servidores públicos reais. Roda no GitHub Actions (precisa de internet).
 import { execSync, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { Host, chromium, overlay, sleep, until, watching } from "./harness.mjs";
+import { Host, binary, chromium, sleep, until, watching } from "./harness.mjs";
 
 const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
 // Janela verde que faz o papel do jogo. Sem placa de vídeo, só janelas clássicas são capturáveis.
@@ -103,6 +104,24 @@ try {
   host.proc.kill("SIGKILL");
   await until("captura encerrada junto", () => captures() === 0, 8000);
   step("fechar à força também encerra a captura");
+
+  // Como a pessoa abre: dois cliques, sem nenhum ajuste. Abre a janela e fecha junto com ela.
+  const data = join(host.dir, "janela");
+  const app = spawn(binary, { env: { ...process.env, DEIXAJOGAR_DATA: data, DEIXAJOGAR_PORT: "21500" }, stdio: "ignore" });
+  const edges = () => Number(execSync(`powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"Name='msedge.exe'\\" | Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1:21500*' } | Measure-Object).Count"`).toString());
+  await until("janela do app", () => edges() > 0, 40000);
+  await sleep(6000);
+  assert.equal(app.exitCode, null, "o app fechou sozinho");
+  const text = readFileSync(join(data, "registro.txt"), "utf8");
+  assert.ok(text.includes("Janela em"), text);
+  step("dois cliques abrem a janela do app");
+  execSync(`powershell -NoProfile -Command "Get-Process msedge | Where-Object MainWindowTitle -like '*DeixaJogar*' | ForEach-Object { [void]$_.CloseMainWindow() }"`);
+  await until("app encerrado", () => app.exitCode !== null, 30000);
+  step("fechar a janela fecha o app");
+
+  const needs = readFileSync(binary).toString("latin1").match(/vcruntime\d+\.dll|msvcp\d+\.dll/gi) ?? [];
+  assert.deepEqual(needs, [], "pediria instalação extra num PC limpo");
+  step("não depende de nada instalado");
 } catch (e) {
   console.log(`FALHOU  ${e.stack}\n--- registro do app\n${host.log.slice(-6000)}`);
   process.exitCode = 1;

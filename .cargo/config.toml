@@ -1,0 +1,3 @@
+# Um arquivo só: sem isto, o programa pediria o "Visual C++ Redistributable" em PCs limpos.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
