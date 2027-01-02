@@ -4,84 +4,130 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#2438e8" />
-  <title>DeixaJogar — Lobby</title>
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="preload" href="/vendor/unbounded.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/styles.css" />
-  <link rel="prefetch" href="/player.js" />
+  <title>DeixaJogar</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
-<body class="lobby-body">
+<body class="app-body" data-screen="home">
   <canvas id="stage" class="stage" aria-hidden="true"></canvas>
 
-  <div class="container">
-    <header class="topbar">
-      <a class="brand" href="/"><img src="/icon.svg" alt="" width="44" height="44" /> DeixaJogar</a>
-      <div class="badges">
-        <span id="hostStatusBadge" class="badge"><span class="dot"></span> Conectando...</span>
-        <span id="vigemBadge" class="badge"><span class="dot"></span> Controle 2</span>
-        <a id="hostLink" href="/host.html" class="btn btn-secondary btn-sm" style="display:none;">Painel do anfitrião</a>
-      </div>
+  <!-- Início -->
+  <main id="home" class="screen home">
+    <div class="brand"><img src="icon.svg" alt="" width="48" height="48" /> DeixaJogar</div>
+    <h1>Deixa eu<br />jogar também!</h1>
+    <div class="choices">
+      <button id="hostBtn" class="btn btn-play">Mostrar meu jogo</button>
+      <button id="joinBtn" class="btn btn-play btn-success">Entrar com código</button>
+    </div>
+  </main>
+
+  <!-- Quem mostra o jogo -->
+  <main id="host" class="screen host" hidden>
+    <header class="bar">
+      <div class="brand"><img src="icon.svg" alt="" width="40" height="40" /> DeixaJogar</div>
+      <button id="closeRoomBtn" class="btn btn-danger btn-sm">Encerrar</button>
     </header>
 
-    <section class="hero">
-      <h1>Deixa eu<br />jogar também!</h1>
-      <p class="lead">
-        O jogo roda no PC do seu amigo. Você entra como Controle 2, direto do navegador, sem instalar nada.
-      </p>
-
-      <div class="name-tag">
-        <label for="guestNameInput">Seu nome</label>
-        <input id="guestNameInput" type="text" maxlength="60" placeholder="Ex.: João" autocomplete="nickname" />
-      </div>
-      <button id="quickPlayBtn" class="btn btn-play">Entrar na partida</button>
-      <p id="identityHint" class="hint">Seu amigo recebe o pedido e decide na hora.</p>
-      <p id="padHint" class="hint pad-hint">Tem um controle? Conecte e aperte um botão: ele já mexe aqui na tela.</p>
-      <button id="padSetupBtn" class="btn btn-secondary btn-sm pad-setup-btn" style="display:none;">Configurar controle</button>
+    <section class="code-card">
+      <p id="codeHint">Passe este código para o seu amigo</p>
+      <output id="codeText" class="code" aria-live="polite"><span>····</span><span>····</span></output>
+      <p id="codeStatus" class="code-status">Criando a sala...</p>
     </section>
 
-    <section class="games" aria-labelledby="gamesTitle">
-      <div class="section-header">
-        <h2 id="gamesTitle">Ou escolha um jogo</h2>
-        <input id="searchInput" type="search" placeholder="Buscar jogo" aria-label="Buscar jogo" />
-      </div>
-      <div id="gamesGrid" class="games-grid"></div>
-    </section>
-  </div>
+    <section id="requests" class="requests" aria-live="assertive"></section>
 
-  <!-- Espera pela aprovação: a cena 3D continua visível atrás -->
-  <div id="waitModal" class="modal-backdrop hidden">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-      <div id="modalSpinner" class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <h2 id="modalTitle" aria-live="polite">Aguardando aprovação...</h2>
-      <p id="modalBody">O pedido foi enviado para o anfitrião. Não feche esta aba.</p>
-      <div class="modal-actions">
-        <a id="openPlayBtn" href="#" class="btn btn-success" style="display:none;">Abrir jogo</a>
-        <button id="closeModalBtn" class="btn btn-secondary">Fechar</button>
+    <div id="setup" class="setup"></div>
+
+    <div class="host-grid">
+      <section id="mediaCard" class="card">
+        <h2>Mostrando</h2>
+        <button id="sourceBtn" class="source-now" type="button">
+          <img id="sourceThumb" alt="" hidden />
+          <span><strong id="sourceName"></strong><small>Trocar tela ou janela</small></span>
+        </button>
+        <div class="media-row">
+          <button id="pauseBtn" class="btn">Esconder a tela</button>
+        </div>
+        <fieldset class="choice"><legend>Resolução</legend><div id="resolution" class="segments"></div></fieldset>
+        <fieldset class="choice"><legend>Quadros por segundo</legend><div id="fps" class="segments"></div></fieldset>
+        <p id="mediaNote" class="note"></p>
+      </section>
+
+      <div class="column">
+        <section class="card">
+          <h2>Na partida</h2>
+          <div id="players" class="players"></div>
+        </section>
+        <section class="card">
+          <div class="card-head">
+            <h2>Sons que seu amigo ouve</h2>
+            <label class="switch"><input id="audioAll" type="checkbox" aria-label="Enviar som" /><i></i></label>
+          </div>
+          <div id="sounds" class="sounds"></div>
+        </section>
       </div>
     </div>
-  </div>
+  </main>
 
-  <dialog id="padSetup" class="modal" aria-labelledby="padSetupTitle">
+  <!-- Quem entra -->
+  <main id="join" class="screen join" hidden>
+    <form id="joinForm" class="panel">
+      <h2>Qual é o código?</h2>
+      <input id="codeInput" class="code-input" type="text" inputmode="text" maxlength="12" placeholder="K7MP-2XQ9"
+        autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Código da sala" />
+      <label class="name-field">Seu nome
+        <input id="nameInput" type="text" maxlength="24" placeholder="Ex.: João" autocomplete="nickname" />
+      </label>
+      <p id="joinError" class="error" role="alert"></p>
+      <div class="actions">
+        <button class="btn btn-success btn-lg" type="submit">Entrar</button>
+        <button class="btn btn-secondary btn-lg" type="button" data-home>Voltar</button>
+      </div>
+      <p id="padHint" class="pad-hint">Ligue seu controle e aperte um botão.</p>
+      <button id="padSetupBtn" class="btn btn-secondary btn-sm" type="button" style="display:none;">Configurar controle</button>
+    </form>
+
+    <div id="waiting" class="panel" hidden>
+      <div class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <h2 id="waitTitle" aria-live="polite">Procurando a sala...</h2>
+      <p id="waitText"></p>
+      <div class="actions"><button id="cancelWaitBtn" class="btn btn-secondary btn-lg">Cancelar</button></div>
+    </div>
+  </main>
+
+  <dialog id="picker" class="picker" aria-labelledby="pickerTitle">
+    <header class="card-head">
+      <h2 id="pickerTitle">O que você quer mostrar?</h2>
+      <button id="pickerClose" class="btn btn-secondary btn-sm">Fechar</button>
+    </header>
+    <h3>Jogos e programas</h3>
+    <div id="pickWindows" class="pick-grid"></div>
+    <h3>Tela inteira</h3>
+    <div id="pickScreens" class="pick-grid"></div>
+  </dialog>
+
+  <dialog id="padSetup" class="panel" aria-labelledby="padSetupTitle">
     <progress id="padSetupProgress" value="0" max="1"></progress>
     <h2 id="padSetupTitle" aria-live="polite"></h2>
     <p id="padSetupText"></p>
-    <div class="modal-actions">
+    <div class="actions">
       <button id="padSetupSkip" class="btn">Pular este</button>
       <button id="padSetupCancel" class="btn btn-secondary">Cancelar</button>
       <button id="padSetupReset" class="btn btn-secondary">Voltar ao padrão</button>
     </div>
   </dialog>
 
-  <script src="/gamepad.js"></script>
-  <script src="/lobby.js"></script>
-  <script src="/pad-setup.js"></script>
+  <script src="gamepad.js"></script>
+  <script src="room.js"></script>
+  <script src="app.js"></script>
+  <script src="pad-setup.js"></script>
   <script type="module">
-    // O lobby funciona inteiro sem 3D: se o WebGL faltar, fica só o fundo colorido
+    // O app funciona inteiro sem 3D: se faltar placa de vídeo, fica só o fundo colorido
     try {
-      const { startLobby } = await import("/scene.js");
+      const { startLobby } = await import("./scene.js");
       window.stage3d = startLobby(document.getElementById("stage"));
-      window.stage3d.setMode(document.body.dataset.mode || "idle");
       document.body.classList.add("has-3d");
+      syncStage();
     } catch (err) {
       console.warn("Cena 3D indisponível:", err);
     }

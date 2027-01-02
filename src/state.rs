@@ -1,29 +1,29 @@
-use crate::audio::AudioHub;
+use crate::audio::{AppSound, AudioHub};
 use crate::capture::{CaptureSettings, VideoPipeline};
 use crate::config::AppConfig;
 use crate::gamepad::{GamepadPacket, VirtualGamepadController, MAX_PADS};
-use crate::games::GameEntry;
-use crate::requests::{JoinRequest, RequestBook};
-use crate::security::{host_name, is_loopback_name};
-use axum::http::{header, HeaderMap};
+use crate::room::Room;
+use crate::setup::{Part, SetupState, Status};
+use crate::sources::{self, Kind, Source};
 use serde::Serialize;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use webrtc::peer_connection::RTCPeerConnection;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionInfo {
     pub id: String,
-    /// Credencial do convidado: fica no servidor e no cookie HttpOnly, nunca em JSON ou log.
+    /// Identificação do navegador do amigo na sala.
+    #[serde(skip)]
+    pub guest: String,
+    /// Credencial da vaga: só vai para o amigo aceito, nunca para a janela ou o log.
     #[serde(skip)]
     pub token: String,
     pub guest_name: String,
-    pub game_id: String,
-    pub game_name: String,
-    pub started_at_ms: u64,
     pub connected: bool,
     /// Número do controle no jogo: 2, 3 ou 4.
     pub controller: usize,
@@ -41,8 +41,21 @@ pub struct MediaState {
     pub paused: bool,
     pub audio: bool,
     pub fps: u32,
-    pub bitrate: String,
+    /// Altura do vídeo; `0` é "Fonte": igual ao que está sendo mostrado.
     pub max_height: u32,
+    pub source: Source,
+}
+
+impl MediaState {
+    /// Internet necessária para a qualidade escolhida: cresce com os pixels e, bem menos, com os
+    /// quadros, porque em 240 FPS cada quadro muda pouco.
+    pub fn bitrate_kbps(&self) -> u32 {
+        let (w, h) = self.source.fit(self.max_height);
+        let pixels = (w * h) as f64 / (1920.0 * 1080.0);
+        let rate = self.fps as f64 / 120.0;
+        let kbps = 20_000.0 * pixels.powf(0.75) * rate.powf(0.6);
+        (kbps as u32).clamp(4_000, 80_000) / 500 * 500
+    }
 }
 
 /// Motivo pelo qual o servidor encerrou uma conexão de sinalização.
@@ -66,125 +79,238 @@ pub struct ActiveSession {
     last_dropped: u64,
 }
 
+/// Amigo esperando o "Aceitar".
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HostEvent {
-    StateChanged {
-        pending_requests: Vec<JoinRequest>,
-        sessions: Vec<ActiveSessionInfo>,
-        vigem_ready: bool,
-        media: MediaState,
-    },
-    RequestAdded {
-        request: JoinRequest,
-    },
-    GamepadState {
-        controller: usize,
-        packet: GamepadPacket,
-    },
+pub struct JoinRequest {
+    pub guest: String,
+    pub name: String,
 }
 
-/// Eventos enviados a TODOS no lobby. Não coloque aqui credenciais nem resultados de pedidos.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub code: Option<String>,
+    /// Ligado a pelo menos um servidor de recados: o código já funciona.
+    pub online: bool,
+    pub requests: Vec<JoinRequest>,
+    pub sessions: Vec<ActiveSessionInfo>,
+    pub media: MediaState,
+    pub bitrate_kbps: u32,
+    pub sounds: Vec<AppSound>,
+    pub setup: SetupState,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum LobbyEvent {
-    StatusChanged {
-        /// `available`, `playing` (há vaga) ou `busy` (sala cheia).
-        status: String,
-        players: usize,
-        max_players: usize,
-        active_game: Option<String>,
-        vigem_ready: bool,
-    },
-    /// Aviso para o dono do pedido consultar o resultado com o segredo dele.
-    RequestUpdated { request_id: String },
+pub enum UiEvent {
+    State(Box<Snapshot>),
+    /// Alguém acabou de pedir para entrar (toca o aviso).
+    Knock { name: String },
+    Gamepad { controller: usize, packet: GamepadPacket },
 }
 
 pub struct AppState {
-    pub games: Vec<GameEntry>,
-    pub requests: RwLock<RequestBook>,
+    pub config: AppConfig,
+    pub ui: broadcast::Sender<UiEvent>,
+    /// Janelas abertas; quando chega a zero o app se encerra.
+    pub windows: AtomicUsize,
+    pub room: Mutex<Option<Room>>,
+    /// Abrir e fechar um de cada vez: um clique rápido não pode abrir uma sala que está fechando.
+    room_change: Mutex<()>,
+    online: AtomicBool,
+    /// Respostas do anfitrião a caminho dos amigos: (amigo, recado).
+    pub decisions: broadcast::Sender<(String, Value)>,
+    pub requests: RwLock<Vec<JoinRequest>>,
     pub sessions: RwLock<Vec<ActiveSession>>,
     pub gamepad: Arc<VirtualGamepadController>,
     pub capture: Arc<Mutex<Option<VideoPipeline>>>,
-    pub host_tx: broadcast::Sender<HostEvent>,
-    pub lobby_tx: broadcast::Sender<LobbyEvent>,
-    pub config: AppConfig,
+    pub audio: AudioHub,
+    pub media: watch::Sender<MediaState>,
+    pub setup: watch::Sender<SetupState>,
+    pub ffmpeg: StdMutex<Option<PathBuf>>,
     next_connection: AtomicU64,
     /// Conexão que manda em cada controle agora (0 = nenhuma).
     current: [AtomicU64; MAX_PADS],
-    pub audio: AudioHub,
-    pub media: watch::Sender<MediaState>,
 }
 
 impl AppState {
-    pub fn new(
-        games: Vec<GameEntry>,
-        gamepad: Arc<VirtualGamepadController>,
-        config: AppConfig,
-    ) -> Self {
-        let (host_tx, _) = broadcast::channel(128);
-        let (lobby_tx, _) = broadcast::channel(128);
+    pub fn new(gamepad: Arc<VirtualGamepadController>, config: AppConfig) -> Self {
         let (media, _) = watch::channel(MediaState {
             paused: false,
             audio: config.audio != crate::audio::AudioSource::Off,
-            fps: config.video_fps,
-            bitrate: config.video_bitrate.clone(),
-            max_height: config.video_max_height,
+            fps: config.fps,
+            max_height: config.max_height,
+            source: main_screen(),
+        });
+        let (setup, _) = watch::channel(SetupState {
+            video: Status::Ready,
+            controller: Status::Ready,
         });
         Self {
-            games,
-            requests: RwLock::new(RequestBook::default()),
+            ui: broadcast::channel(256).0,
+            windows: AtomicUsize::new(0),
+            room: Mutex::default(),
+            room_change: Mutex::default(),
+            online: AtomicBool::new(false),
+            decisions: broadcast::channel(64).0,
+            requests: RwLock::default(),
             sessions: RwLock::default(),
             gamepad,
-            capture: Arc::new(Mutex::new(None)),
-            host_tx,
-            lobby_tx,
+            capture: Arc::default(),
             audio: AudioHub::new(config.audio),
             media,
+            setup,
+            ffmpeg: StdMutex::new(None),
             config,
             next_connection: AtomicU64::new(1),
             current: Default::default(),
         }
     }
 
-    pub async fn host_snapshot(&self) -> HostEvent {
-        HostEvent::StateChanged {
-            pending_requests: self.requests.read().await.pending().to_vec(),
+    pub async fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            code: self.room.lock().await.as_ref().map(|r| r.code.clone()),
+            online: self.online.load(Ordering::SeqCst),
+            requests: self.requests.read().await.clone(),
             sessions: self.sessions_info().await,
+            bitrate_kbps: self.media.borrow().bitrate_kbps(),
             media: self.media.borrow().clone(),
-            vigem_ready: self.gamepad.is_driver_available(),
+            sounds: self.audio.apps.borrow().clone(),
+            setup: self.setup.borrow().clone(),
         }
     }
 
-    pub async fn lobby_snapshot(&self) -> LobbyEvent {
-        let sessions = self.sessions_info().await;
-        let status = match sessions.len() {
-            0 => "available",
-            n if n < self.config.max_guests => "playing",
-            _ => "busy",
+    pub async fn emit(&self) {
+        let _ = self.ui.send(UiEvent::State(Box::new(self.snapshot().await)));
+    }
+
+    // ---------------------------------------------------------------- sala
+
+    pub async fn open_room(self: &Arc<Self>) {
+        let _turn = self.room_change.lock().await;
+        if self.room.lock().await.is_some() {
+            return;
+        }
+        let room = Room::open(Arc::clone(self)).await;
+        *self.room.lock().await = Some(room);
+        self.emit().await;
+    }
+
+    /// Fecha a sala: o código deixa de valer e todos saem.
+    pub async fn close_room(&self) {
+        let _turn = self.room_change.lock().await;
+        self.stop_all_sessions("Seu amigo encerrou a partida.").await;
+        for r in self.requests.write().await.drain(..) {
+            self.reply(&r.guest, json!({"type": "rejected", "reason": "Seu amigo fechou a sala."}));
+        }
+        // Dá tempo de os avisos saírem antes de desligar os servidores
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *self.room.lock().await = None;
+        self.online.store(false, Ordering::SeqCst);
+        self.media.send_modify(|m| m.paused = false);
+        self.emit().await;
+    }
+
+    pub fn set_online(self: &Arc<Self>, online: bool) {
+        if self.online.swap(online, Ordering::SeqCst) != online {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.emit().await });
+        }
+    }
+
+    fn reply(&self, guest: &str, msg: Value) {
+        let _ = self.decisions.send((guest.to_string(), msg));
+    }
+
+    pub fn notify_request(&self, name: &str) {
+        let _ = self.ui.send(UiEvent::Knock { name: name.to_string() });
+    }
+
+    pub async fn remove_request(&self, guest: &str) -> Option<JoinRequest> {
+        let removed = {
+            let mut list = self.requests.write().await;
+            let pos = list.iter().position(|r| r.guest == guest)?;
+            list.remove(pos)
         };
-        LobbyEvent::StatusChanged {
-            status: status.to_string(),
-            players: sessions.len(),
-            max_players: self.config.max_guests,
-            active_game: sessions.into_iter().next().map(|s| s.game_name),
-            vigem_ready: self.gamepad.is_driver_available(),
+        self.emit().await;
+        Some(removed)
+    }
+
+    pub async fn accept(self: &Arc<Self>, guest: &str) -> Result<(), &'static str> {
+        if self.sessions.read().await.len() >= self.config.max_guests {
+            return Err("A sala está cheia. Tire alguém antes de aceitar.");
+        }
+        let request = self.remove_request(guest).await.ok_or("Essa pessoa desistiu.")?;
+        let info = ActiveSessionInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            guest: request.guest.clone(),
+            token: uuid::Uuid::new_v4().to_string(),
+            guest_name: request.name,
+            connected: false,
+            controller: 0, // definido pela vaga
+        };
+        let info = self.start_session(info).await.ok_or("A sala está cheia.")?;
+        self.reply(guest, json!({"type": "accepted", "token": info.token}));
+        // Aceito que nunca chega a conectar não pode ocupar a vaga para sempre
+        let (state, id) = (Arc::clone(self), info.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            state
+                .stop_sessions("A conexão não fechou a tempo.", |s| {
+                    s.info.id == id && s.connection.is_none() && s.last_dropped == 0
+                })
+                .await;
+        });
+        // Adianta a captura enquanto o amigo se conecta: ele entra um segundo antes
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = state.ensure_capture().await;
+            // Se ele desistiu nesse meio-tempo, não deixa a tela sendo lida à toa
+            if state.sessions.read().await.is_empty() {
+                if let Some(p) = state.capture.lock().await.take() {
+                    p.stop().await;
+                }
+            }
+        });
+        self.emit().await;
+        Ok(())
+    }
+
+    pub async fn reject(&self, guest: &str) {
+        if self.remove_request(guest).await.is_some() {
+            self.reply(guest, json!({"type": "rejected", "reason": "Seu amigo não pode jogar agora."}));
         }
     }
 
-    pub async fn emit_state_snapshot(&self) {
-        let _ = self.host_tx.send(self.host_snapshot().await);
-        let _ = self.lobby_tx.send(self.lobby_snapshot().await);
+    pub async fn token_of_guest(&self, guest: &str) -> Option<String> {
+        let sessions = self.sessions.read().await;
+        sessions.iter().find(|s| s.info.guest == guest).map(|s| s.info.token.clone())
+    }
+
+    pub async fn has_token(&self, token: &str) -> bool {
+        self.sessions.read().await.iter().any(|s| s.info.token == token)
+    }
+
+    /// Terminou de instalar algo com a partida já em andamento: põe para funcionar na hora.
+    pub async fn setup_finished(&self, part: Part) {
+        match part {
+            Part::Controller => {
+                for s in self.sessions.read().await.iter() {
+                    self.gamepad.plug_in(s.info.slot());
+                }
+            }
+            // Quem entrou antes do vídeo existir refaz a conexão
+            Part::Video => {
+                for s in self.sessions.read().await.iter() {
+                    self.reply(&s.info.guest, json!({"type": "retry"}));
+                }
+            }
+        }
     }
 
     pub async fn sessions_info(&self) -> Vec<ActiveSessionInfo> {
         let mut list: Vec<_> = self.sessions.read().await.iter().map(|s| s.info.clone()).collect();
         list.sort_by_key(|s| s.controller);
         list
-    }
-
-    pub async fn is_full(&self) -> bool {
-        self.sessions.read().await.len() >= self.config.max_guests
     }
 
     /// Ocupa a primeira vaga livre e pluga o controle dela. `None` se a sala está cheia.
@@ -240,7 +366,7 @@ impl AppState {
                 s.info.connected = true;
             }
         }
-        self.emit_state_snapshot().await;
+        self.emit().await;
     }
 
     /// Queda involuntária: solta os botões e mantém a autorização por `reconnect_secs`.
@@ -260,7 +386,7 @@ impl AppState {
             self.current[s.info.slot()].store(0, Ordering::SeqCst);
             self.gamepad.neutralize(s.info.slot());
         }
-        self.emit_state_snapshot().await;
+        self.emit().await;
 
         let state = Arc::clone(self);
         tokio::spawn(async move {
@@ -273,12 +399,9 @@ impl AppState {
         });
     }
 
-    /// O convidado clicou em Sair: encerra sem esperar o prazo de reconexão.
-    pub async fn leave_session(&self, id: u64) {
-        self.stop_sessions("O convidado saiu.", |s| {
-            s.connection.as_ref().is_some_and(|c| c.id == id)
-        })
-        .await;
+    /// O amigo clicou em Sair: encerra sem esperar o prazo de reconexão.
+    pub async fn leave_by_token(&self, token: &str) {
+        self.stop_sessions("Você saiu.", |s| s.info.token == token).await;
     }
 
     pub async fn stop_session(&self, session_id: &str, reason: &str) -> bool {
@@ -337,19 +460,56 @@ impl AppState {
         if let Some(p) = pipeline {
             p.stop().await;
         }
-        self.emit_state_snapshot().await;
+        self.emit().await;
         true
     }
 
     pub fn capture_settings(&self) -> CaptureSettings {
         let m = self.media.borrow();
         CaptureSettings {
-            program: "ffmpeg".to_string(),
+            program: self.ffmpeg.lock().unwrap().as_ref().map_or_else(
+                || "ffmpeg".to_string(),
+                |p| p.to_string_lossy().into_owned(),
+            ),
             fps: m.fps,
-            bitrate: m.bitrate.clone(),
+            bitrate: format!("{}k", m.bitrate_kbps()),
+            source: m.source.clone(),
             max_height: m.max_height,
             blank: m.paused,
         }
+    }
+
+    pub async fn refresh_sounds(&self) {
+        // Conversar com o Windows pode demorar: não segura as outras tarefas
+        tokio::task::block_in_place(|| self.audio.refresh());
+    }
+
+    /// Acompanha programas que abrem e fecham enquanto a sala existe.
+    pub fn watch_sounds(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut changed = state.audio.apps.subscribe();
+            let mut tick = tokio::time::interval(Duration::from_millis(1000));
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if state.room.lock().await.is_some() {
+                            state.refresh_sounds().await;
+                        }
+                    }
+                    Ok(()) = changed.changed() => state.emit().await,
+                }
+            }
+        });
+    }
+
+    /// Liga a captura se ainda não estiver ligada.
+    pub async fn ensure_capture(&self) -> Result<(), String> {
+        let mut capture = self.capture.lock().await;
+        if capture.is_none() {
+            *capture = Some(VideoPipeline::start(self.capture_settings()).await?);
+        }
+        Ok(())
     }
 
     /// Aplica um ajuste do anfitrião. A pausa corta controle e som antes de trocar a imagem.
@@ -359,168 +519,58 @@ impl AppState {
         let after = self.media.borrow().clone();
 
         self.audio.set_muted(after.paused || !after.audio);
+        if before.source != after.source {
+            let window = after.source.kind == Kind::Window;
+            self.audio.follow(window.then(|| after.source.exe.clone()));
+            self.refresh_sounds().await;
+        }
         if after.paused {
             for slot in 0..MAX_PADS {
                 self.gamepad.neutralize(slot);
             }
         }
-        let picture = |m: &MediaState| (m.paused, m.fps, m.bitrate.clone(), m.max_height);
+        let picture = |m: &MediaState| (m.paused, m.fps, m.source.clone(), m.max_height);
         if picture(&before) != picture(&after) {
             if let Some(pipeline) = self.capture.lock().await.as_ref() {
                 let settings = self.capture_settings();
                 pipeline.reconfigure(|s| *s = settings).await;
             }
         }
-        self.emit_state_snapshot().await;
-    }
-
-    /// Expira periodicamente pedidos abandonados.
-    pub fn spawn_request_expiry(self: &Arc<Self>) {
-        let state = Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                let changed = state.requests.write().await.prune(now_ms());
-                if changed {
-                    state.emit_state_snapshot().await;
-                }
-            }
-        });
+        self.emit().await;
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// Retorna true SOMENTE para conexões diretas de loopback sem headers de proxy/Tailscale.
-/// Garante que amigos acessando via `tailscale serve` nunca acessem `/host.html`, `/api/host/*` ou `/ws/host`.
-pub fn is_local_host(headers: &HeaderMap, addr: SocketAddr) -> bool {
-    if !addr.ip().is_loopback() {
-        return false;
-    }
-
-    const PROXY_HEADERS: [&str; 4] = [
-        "tailscale-user-login",
-        "tailscale-user-name",
-        "x-forwarded-for",
-        "forwarded",
-    ];
-
-    for h in PROXY_HEADERS {
-        if headers.contains_key(h) {
-            return false;
-        }
-    }
-
-    // Um domínio externo apontado para 127.0.0.1 (DNS rebinding) não é o painel local
-    match headers.get(header::HOST) {
-        Some(host) => host.to_str().is_ok_and(|h| is_loopback_name(&host_name(h))),
-        None => true,
-    }
-}
-
-/// Só confia nos cabeçalhos quando a conexão vem do proxy local; pela rede qualquer um os forja.
-pub fn extract_tailscale_name(headers: &HeaderMap, addr: SocketAddr) -> Option<String> {
-    if !addr.ip().is_loopback() {
-        return None;
-    }
-    headers
-        .get("tailscale-user-name")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("tailscale-user-login")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+/// Ponto de partida até a pessoa escolher outra coisa.
+fn main_screen() -> Source {
+    let list = sources::sources();
+    list.iter().find(|s| s.primary).or(list.first()).cloned().unwrap_or(Source {
+        kind: Kind::Screen,
+        id: 0,
+        title: "Tela 1".into(),
+        width: 1920,
+        height: 1080,
+        primary: true,
+        hz: None,
+        exe: String::new(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    fn loopback_v4() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)
-    }
-
-    #[test]
-    fn allows_pure_loopback_v4_and_v6() {
-        let headers = HeaderMap::new();
-        assert!(is_local_host(&headers, loopback_v4()));
-        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 50000);
-        assert!(is_local_host(&headers, v6));
-    }
-
-    #[test]
-    fn blocks_loopback_with_tailscale_or_proxy_headers() {
-        let mut h1 = HeaderMap::new();
-        h1.insert(
-            "tailscale-user-login",
-            HeaderValue::from_static("amigo@example.com"),
-        );
-        assert!(!is_local_host(&h1, loopback_v4()));
-
-        let mut h2 = HeaderMap::new();
-        h2.insert("tailscale-user-name", HeaderValue::from_static("Amigo"));
-        assert!(!is_local_host(&h2, loopback_v4()));
-
-        let mut h3 = HeaderMap::new();
-        h3.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.20"));
-        assert!(!is_local_host(&h3, loopback_v4()));
-
-        let mut h4 = HeaderMap::new();
-        h4.insert("forwarded", HeaderValue::from_static("for=100.64.0.20"));
-        assert!(!is_local_host(&h4, loopback_v4()));
-    }
-
-    #[test]
-    fn blocks_external_ip() {
-        let headers = HeaderMap::new();
-        let ext = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 20)), 50000);
-        assert!(!is_local_host(&headers, ext));
-    }
-
-    #[test]
-    fn blocks_rebound_host_and_ignores_forged_identity() {
-        let mut h = HeaderMap::new();
-        h.insert("host", HeaderValue::from_static("atacante.example"));
-        assert!(!is_local_host(&h, loopback_v4()));
-        h.insert("host", HeaderValue::from_static("localhost:7878"));
-        assert!(is_local_host(&h, loopback_v4()));
-
-        h.insert("tailscale-user-name", HeaderValue::from_static("Amigo"));
-        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000);
-        assert_eq!(extract_tailscale_name(&h, lan), None);
-        assert_eq!(extract_tailscale_name(&h, loopback_v4()).as_deref(), Some("Amigo"));
-    }
 
     async fn state_with_session(reconnect_secs: u64) -> Arc<AppState> {
         let config = AppConfig {
             reconnect_secs,
             ..Default::default()
         };
-        let state = Arc::new(AppState::new(
-            vec![],
-            Arc::new(VirtualGamepadController::new()),
-            config,
-        ));
+        let state = Arc::new(AppState::new(Arc::new(VirtualGamepadController::new()), config));
         state
             .start_session(ActiveSessionInfo {
                 id: "s1".into(),
+                guest: "g1".into(),
                 token: "token-secreto".into(),
                 guest_name: "Ana".into(),
-                game_id: "g".into(),
-                game_name: "Jogo".into(),
-                started_at_ms: 0,
                 connected: false,
                 controller: 0,
             })
@@ -534,7 +584,7 @@ mod tests {
         Arc::new(api.new_peer_connection(Default::default()).await.unwrap())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn replaced_connection_cannot_end_the_new_one() {
         let state = state_with_session(1).await;
         let (a, _, a_end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
@@ -543,13 +593,13 @@ mod tests {
 
         // Limpeza atrasada de A, inclusive após o prazo de reconexão
         state.detach_connection(a).await;
-        state.leave_session(a).await;
+        
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(state.is_current_connection(b));
         assert!(!state.sessions_info().await.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn drop_keeps_authorization_for_the_grace_period_only() {
         let state = state_with_session(1).await;
         let (a, _, _e) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
@@ -567,7 +617,7 @@ mod tests {
         assert!(state.attach_connection("token-secreto", &peer().await).await.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn stop_and_leave_revoke_immediately() {
         let state = state_with_session(60).await;
         let (_, _, end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
@@ -577,35 +627,30 @@ mod tests {
         assert!(state.attach_connection("token-secreto", &peer().await).await.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn events_never_carry_the_session_token() {
         let state = state_with_session(1).await;
-        let host = serde_json::to_string(&state.host_snapshot().await).unwrap();
-        let lobby = serde_json::to_string(&state.lobby_snapshot().await).unwrap();
-        assert!(!host.contains("token"), "{host}");
-        assert!(!lobby.contains("token"), "{lobby}");
+        let json = serde_json::to_string(&state.snapshot().await).unwrap();
+        assert!(json.contains("Ana") && !json.contains("token"), "{json}");
     }
 
     fn guest(name: &str) -> ActiveSessionInfo {
         ActiveSessionInfo {
             id: name.into(),
+            guest: name.into(),
             token: format!("token-{name}"),
             guest_name: name.into(),
-            game_id: "g".into(),
-            game_name: "Jogo".into(),
-            started_at_ms: 0,
             connected: false,
             controller: 0,
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn room_holds_three_and_reuses_the_freed_seat() {
         let state = state_with_session(60).await;
         let bia = state.start_session(guest("bia")).await.unwrap();
         let caio = state.start_session(guest("caio")).await.unwrap();
         assert_eq!((bia.controller, caio.controller), (3, 4));
-        assert!(state.is_full().await);
         assert!(state.start_session(guest("davi")).await.is_none());
 
         let (caio_conn, slot, mut caio_end) =
@@ -621,7 +666,7 @@ mod tests {
         assert_eq!(state.sessions_info().await.len(), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn pause_survives_until_the_host_resumes() {
         let state = state_with_session(60).await;
         state.change_media(|m| m.paused = true).await;
@@ -631,5 +676,48 @@ mod tests {
         assert!(state.capture_settings().blank, "trocar de convidado não pode mostrar a tela");
         state.change_media(|m| m.paused = false).await;
         assert!(!state.capture_settings().blank);
+    }
+
+    async fn knock(state: &AppState, guest: &str) {
+        state.requests.write().await.push(JoinRequest {
+            guest: guest.into(),
+            name: guest.into(),
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accept_gives_a_private_token_and_full_room_keeps_the_queue() {
+        let state = state_with_session(60).await;
+        let mut replies = state.decisions.subscribe();
+        for g in ["bia", "caio", "davi"] {
+            knock(&state, g).await;
+        }
+        state.accept("bia").await.unwrap();
+        let (to, msg) = replies.recv().await.unwrap();
+        assert_eq!((to.as_str(), msg["type"].as_str()), ("bia", Some("accepted")));
+        assert_eq!(state.token_of_guest("bia").await.as_deref(), msg["token"].as_str());
+        state.accept("caio").await.unwrap();
+        assert!(state.accept("davi").await.is_err());
+        assert_eq!(state.requests.read().await.len(), 1, "o pedido continua na fila");
+        state.reject("davi").await;
+        assert!(state.accept("davi").await.is_err());
+
+        let token = state.token_of_guest("bia").await.unwrap();
+        state.leave_by_token(&token).await;
+        assert!(!state.has_token(&token).await);
+        assert_eq!(state.sessions_info().await.len(), 2);
+    }
+
+    #[test]
+    fn bitrate_follows_the_picture() {
+        let m = |height, fps| {
+            let mut source = main_screen();
+            (source.width, source.height) = (3840, 2160);
+            MediaState { paused: false, audio: true, fps, max_height: height, source }.bitrate_kbps()
+        };
+        assert_eq!(m(1080, 120), 20_000);
+        assert!(m(720, 120) < 12_000 && m(720, 120) > 8_000);
+        assert!(m(1440, 120) > 28_000 && m(0, 120) > m(1440, 120));
+        assert!(m(1080, 240) > 28_000 && m(1080, 240) < 40_000);
     }
 }

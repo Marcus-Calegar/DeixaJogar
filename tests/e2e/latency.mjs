@@ -3,13 +3,13 @@
 // Uso: cargo build --release && DEIXAJOGAR_BIN=target/release/deixajogar node tests/e2e/latency.mjs
 import { Host, chromium, sleep } from "./harness.mjs";
 
-const fps = process.env.FPS || "60";
+const fps = process.env.FPS || "120";
 const seconds = Number(process.env.SECONDS_MEASURED || 10);
-const browser = await chromium.launch();
+const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
 const host = await Host.start(browser, 17000 + (process.pid % 900), {
   E2E_CLOCK: fps,
   DEIXAJOGAR_AUDIO: process.env.AUDIO || "tom", // com som, como numa partida
-  DEIXAJOGAR_VIDEO_FPS: fps,
+  DEIXAJOGAR_FPS: fps,
 });
 const stats = (list) => {
   const s = [...list].sort((a, b) => a - b);

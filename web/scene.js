@@ -2,7 +2,7 @@
 //
 // Regra de ouro: nada daqui roda em /play.html. Durante o jogo a GPU é só do vídeo.
 // No painel (que roda no PC do jogo) o desenho só acontece quando o controle muda.
-import * as T from "/vendor/three.min.js";
+import * as T from "./vendor/three.min.js";
 
 const COLORS = {
   blue: 0x2438e8,
@@ -401,7 +401,8 @@ const easeInOut = (x) => (x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2);
 const VIEW_HEIGHT = 2 * 14.5 * Math.tan((18 * Math.PI) / 180);
 
 /**
- * Cena de fundo do lobby. `setMode("idle" | "waiting" | "launch")` acompanha o pedido.
+ * Cena de fundo do lobby. `setMode("idle" | "waiting" | "launch" | "off")` acompanha a tela;
+ * em "off" nada é desenhado.
  */
 export function startLobby(canvas) {
   const renderer = createRenderer(canvas, true);
@@ -467,7 +468,7 @@ export function startLobby(canvas) {
   });
   // Arrastar no espaço livre da cena gira o controle
   addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "mouse" && !e.target.closest("a, button, input, .game-card, .modal, .name-tag")) dragging = e.clientX;
+    if (e.pointerType === "mouse" && !e.target.closest("a, button, input, .panel")) dragging = e.clientX;
   });
   addEventListener("pointerup", () => (dragging = null));
 
@@ -569,7 +570,7 @@ export function startLobby(canvas) {
     requestAnimationFrame(loop);
   };
   const sync = () => {
-    const shouldRun = !document.hidden && !reduced;
+    const shouldRun = !document.hidden && !reduced && mode !== "off";
     if (shouldRun && !running) {
       last = 0;
       requestAnimationFrame(loop);
@@ -585,54 +586,9 @@ export function startLobby(canvas) {
       if (next === mode) return;
       mode = next;
       modeAt = performance.now() / 1000;
-      if (reduced) frame(performance.now());
-    },
-  };
-}
-
-// ---------------------------------------------------------------- painel do anfitrião
-
-/** Controle 2 ao vivo. Só desenha quando chega um estado novo, para não tirar GPU do jogo. */
-export function startMonitor(canvas) {
-  const renderer = createRenderer(canvas, false);
-  const scene = new T.Scene();
-  lightScene(scene, renderer);
-  const camera = new T.PerspectiveCamera(30, 1, 0.1, 40);
-  camera.position.set(0, 2.2, 11.6);
-  camera.lookAt(0, -0.35, 0);
-  const pad = createController();
-  pad.group.rotation.x = -0.38;
-  scene.add(pad.group);
-  let queued = false, last = 0;
-
-  const draw = (ms) => {
-    queued = false;
-    const dt = Math.min(0.05, last ? (ms - last) / 1000 : 0.016);
-    last = ms;
-    const moving = pad.update(dt);
-    renderer.render(scene, camera);
-    if (moving) request();
-    else last = 0;
-  };
-  const request = () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(draw);
-  };
-  new ResizeObserver(() => {
-    const { clientWidth: w, clientHeight: h } = canvas;
-    if (!w || !h) return;
-    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5));
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-    request();
-  }).observe(canvas);
-
-  return {
-    apply(packet) {
-      pad.apply(packet);
-      request();
+      canvas.style.visibility = mode === "off" ? "hidden" : "";
+      sync();
+      if (reduced && mode !== "off") frame(performance.now());
     },
   };
 }

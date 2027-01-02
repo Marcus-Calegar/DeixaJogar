@@ -237,8 +237,11 @@ impl VirtualGamepadController {
         }
     }
 
-    pub fn is_driver_available(&self) -> bool {
-        self.driver_available.load(Ordering::SeqCst)
+    /// Confere de novo se o driver existe (ele pode ter acabado de ser instalado).
+    pub fn recheck_driver(&self) -> bool {
+        let present = driver_present();
+        self.driver_available.store(present, Ordering::SeqCst);
+        present
     }
 
     #[cfg(test)]

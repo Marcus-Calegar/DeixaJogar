@@ -1,107 +1,88 @@
+//! DeixaJogar: um código e seu amigo joga no seu PC.
+// Sem janela preta: quem aparece é a janela do app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod audio;
 mod capture;
 mod config;
-mod diagnostics;
 mod gamepad;
-mod games;
-mod requests;
+mod mqtt;
+mod room;
 mod rtc;
 mod security;
+mod setup;
+mod sources;
 mod state;
+mod window;
 
-use crate::api::build_router;
-use crate::config::{load_dotenv_file, AppConfig};
+use crate::config::AppConfig;
 use crate::gamepad::VirtualGamepadController;
-use crate::games::discover_games;
 use crate::state::AppState;
-use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::net::TcpListener;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    enter_project_dir();
-    load_dotenv_file(Path::new(".env"));
+    let config = AppConfig::from_vars(|k| std::env::var(k).ok());
+    start_log(&config);
+    // O pós-quântico do aviso exigiria outra biblioteca em C; os recados já têm criptografia própria
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("criptografia iniciada uma vez só");
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,webrtc=warn,webrtc_ice=warn,webrtc_dtls=warn"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
-    let cfg = AppConfig::from_env();
-    let catalog = discover_games(Path::new(&cfg.games_file), &cfg.extra_steam_paths);
+    let listener = bind(config.port).await;
+    let addr = listener.local_addr().expect("porta local");
     let gamepad = Arc::new(VirtualGamepadController::new());
-    let vigem_status = if gamepad.is_driver_available() {
-        "OK (Xbox 360 virtual ativo)"
-    } else {
-        "AUSENTE (modo telemetria — instale: winget install Nefarius.ViGEmBus)"
-    };
+    let state = Arc::new(AppState::new(gamepad, config));
+    setup::detect(&state).await;
+    state.watch_sounds();
 
-    let ts_cmd = cfg.tailscale_serve_command();
-    let ts_url = cfg.tailscale_url.clone();
-    let port = cfg.port;
-    let bind_ip: IpAddr = cfg
-        .bind_addr
-        .parse()
-        .expect("bind_addr já validado em AppConfig");
+    let app = api::build_router(Arc::clone(&state));
+    let url = format!("http://{addr}/");
+    println!("DeixaJogar em {url}");
+    info!("Janela em {url}");
+    if state.config.window {
+        window::open(&url, &state.config.data_dir);
+    }
 
-    let state = Arc::new(AppState::new(catalog, gamepad, cfg));
-    state.spawn_request_expiry();
-    let app = build_router(Arc::clone(&state));
-
-    let addr = SocketAddr::from((bind_ip, port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("Falha ao abrir porta TCP do servidor");
-
-    println!();
-    println!("============================================================");
-    println!("  DeixaJogar - Host WebRTC + Controle 2 (Rust)");
-    println!("============================================================");
-    println!("  Painel do Anfitriao : http://127.0.0.1:{port}/host.html");
-    println!("  Lobby (Local)       : http://127.0.0.1:{port}/");
-    println!("  Driver ViGEmBus     : {vigem_status}");
-    println!("  Tailscale Serve     : {ts_cmd}");
-    println!("  Link para amigos    : {ts_url}");
-    println!("============================================================");
-    println!();
-
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    // Não espera os WebSockets fecharem: com o painel aberto, isso nunca terminaria
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::select! {
-        result = async { server.await } => result.expect("Erro no servidor HTTP"),
-        _ = shutdown_signal() => {
-            state.stop_all_sessions("O anfitrião fechou o DeixaJogar.").await;
-            // Tempo para o aviso chegar ao convidado
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        result = async { server.await } => result.expect("servidor local"),
+        _ = tokio::signal::ctrl_c() => {}
+        _ = window::wait_closed(&state), if state.config.window => {}
+    }
+    state.close_room().await;
+}
+
+/// Porta estável entre aberturas: o navegador guarda nome e configuração do controle por endereço.
+async fn bind(fixed: Option<u16>) -> TcpListener {
+    let ports = match fixed {
+        Some(p) => p..p + 1,
+        None => 7878..7890,
+    };
+    for port in ports.chain(fixed.is_none().then_some(0)) {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+            return l;
         }
     }
+    panic!("nenhuma porta local livre");
 }
 
-/// O site e o `.env` ficam ao lado do projeto. Aberto por atalho ou duplo clique, o programa começa
-/// em outra pasta: procura a certa subindo a partir do executável.
-fn enter_project_dir() {
-    if Path::new("web/index.html").is_file() {
-        return;
-    }
-    let found = std::env::current_exe().ok().and_then(|exe| {
-        exe.ancestors()
-            .skip(1)
-            .find(|dir| dir.join("web/index.html").is_file())
-            .map(Path::to_path_buf)
+/// Sem janela preta, o registro vai para um arquivo que a pessoa pode mandar se algo der errado.
+fn start_log(config: &AppConfig) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("info,webrtc=warn,webrtc_ice=error,webrtc_dtls=warn,webrtc_mdns=error")
     });
-    if let Some(dir) = found {
-        let _ = std::env::set_current_dir(dir);
-    } else {
-        eprintln!("Não achei a pasta web/. Deixe o executável dentro da pasta do projeto.");
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    let file = std::fs::create_dir_all(&config.data_dir)
+        .and_then(|_| std::fs::File::create(config.data_dir.join("registro.txt")));
+    match file {
+        Ok(f) if config.window => log.with_ansi(false).with_writer(std::sync::Mutex::new(f)).init(),
+        _ => log.init(),
     }
-}
-
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\nEncerrando DeixaJogar...");
 }

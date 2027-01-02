@@ -1,4 +1,7 @@
-// A autorização de jogo fica em um cookie HttpOnly: este script não a vê nem precisa dela.
+// Partida do lado de quem entrou. A sala (room.js) só apresenta os dois PCs; vídeo, som e controle
+// correm direto entre eles.
+
+const seat = JSON.parse(sessionStorage.getItem("deixajogar_seat") || "null"); // { code, guest, token }
 
 const playerStage = document.getElementById("playerStage");
 const remoteVideo = document.getElementById("remoteVideo");
@@ -19,7 +22,9 @@ const fullscreenBtn = document.getElementById("fullscreenBtn");
 const virtualPad = document.getElementById("virtualPad");
 
 const soundBtn = document.getElementById("soundBtn");
-const remoteAudio = document.getElementById("remoteAudio");
+const mixer = document.getElementById("mixer");
+const mixerList = document.getElementById("mixerList");
+const soundAll = document.getElementById("soundAll");
 const leaveBtn = document.getElementById("leaveBtn");
 
 const CONNECT_LIMIT_MS = 15000; // negociar WebRTC
@@ -31,7 +36,10 @@ const INPUT_REPEATS = 3;
 const INPUT_HEARTBEAT_MS = 50;
 const RECONNECT_WINDOW_MS = 30000; // igual ao prazo padrão do servidor
 
-let ws = null;
+let link = null; // recados pela sala
+let offerId = null;
+let offerTimer = null;
+let onAnswer = null;
 let pc = null;
 let dc = null;
 let latency = null; // { rtt, buffer, decode } em ms
@@ -46,6 +54,7 @@ let sessionEnded = false;
 let needsTap = false;
 let stalled = false;
 let paused = false; // pausa de privacidade do anfitrião
+let capture = { down: false, steady: true }; // situação da captura no outro PC
 let controllerNumber = 2;
 
 // Estado do controle na tela
@@ -56,7 +65,6 @@ const virtualAxes = { lx: 0, ly: 0, rx: 0, ry: 0 };
 // Relógios da conexão atual
 let iceWatchdog = null;
 let disconnectedTimer = null;
-let pingTimer = null;
 let statsTimer = null;
 let framesDecoded = 0;
 let lastFrameAt = 0;
@@ -65,6 +73,7 @@ let lastFrameAt = 0;
 let reconnectTimer = null;
 let reconnectSince = null;
 let reconnectTries = 0;
+let everConnected = false;
 
 function showOverlay(title, body, opts = {}) {
   const { hideSpinner = false, detail = "", showRetry = false, showPlayNow = false } = opts;
@@ -85,7 +94,7 @@ function hideOverlay() {
 function clearTimers() {
   clearTimeout(iceWatchdog);
   clearTimeout(disconnectedTimer);
-  clearInterval(pingTimer);
+  clearInterval(offerTimer);
   clearInterval(statsTimer);
 }
 
@@ -113,30 +122,6 @@ function setRtcBadge(state) {
   rtcBadge.className = cls;
   const labels = { connected: "Conectado", failed: "Falhou", closed: "Encerrado", disconnected: "Sem conexão" };
   rtcBadge.innerHTML = `<span class="dot"></span> ${labels[state] || "Conectando"}`;
-}
-
-function normalizeCandidate(raw) {
-  if (!raw || !raw.candidate) return null;
-  const cand = { candidate: raw.candidate };
-  if (typeof raw.sdpMid === "string" && raw.sdpMid.length > 0) {
-    cand.sdpMid = raw.sdpMid;
-  } else {
-    cand.sdpMLineIndex = typeof raw.sdpMLineIndex === "number" ? raw.sdpMLineIndex : 0;
-  }
-  if (typeof raw.usernameFragment === "string" && raw.usernameFragment.length > 0) {
-    cand.usernameFragment = raw.usernameFragment;
-  }
-  return cand;
-}
-
-async function applyIceCandidate(raw) {
-  const cand = normalizeCandidate(raw);
-  if (!cand || !pc) return;
-  try {
-    await pc.addIceCandidate(cand);
-  } catch (err) {
-    console.warn("Falha ao adicionar ICE candidate:", cand, err);
-  }
 }
 
 function tryPlayVideo() {
@@ -214,39 +199,92 @@ function playRumble(strong, weak) {
   }
 }
 
-// ---- Som do jogo
+// ---- Som: uma faixa por programa do PC do amigo, cada uma com liga/desliga e volume
+const SOUND_LANES = 6;
+const lanes = Array.from({ length: SOUND_LANES }, () => {
+  const el = new Audio();
+  el.autoplay = true;
+  return el;
+});
+let sounds = []; // [[faixa, nome do programa]]
 let soundOn = localStorage.getItem("deixajogar_sound") !== "off";
+let volumes = {}; // nome do programa -> { on, volume }, lembrado entre partidas
+try {
+  volumes = JSON.parse(localStorage.getItem("deixajogar_mixer")) || {};
+} catch (_) {}
+const volumeOf = (name) => volumes[name] ?? { on: true, volume: 1 };
 
 function updateSound() {
-  remoteAudio.muted = !soundOn;
-  if (!soundOn || !remoteAudio.srcObject) {
-    soundBtn.textContent = soundOn ? "Som ligado" : "Som desligado";
-    return;
-  }
-  remoteAudio.play().then(
-    () => (soundBtn.textContent = "Som ligado"),
-    (err) => {
-      // O navegador só libera som depois de um toque na página
-      if (err.name === "NotAllowedError") soundBtn.textContent = "Ativar som";
+  const names = new Map(sounds);
+  let blocked = false;
+  lanes.forEach((el, i) => {
+    const v = names.has(i) ? volumeOf(names.get(i)) : { on: false, volume: 0 };
+    el.muted = !soundOn || !v.on;
+    el.volume = v.volume;
+    if (el.srcObject && el.paused) {
+      el.play().catch((err) => {
+        // O navegador só libera som depois de um toque na página
+        if (err.name === "NotAllowedError" && !blocked) {
+          blocked = true;
+          soundBtn.textContent = "Ativar som";
+        }
+      });
     }
-  );
+  });
+  soundBtn.textContent = soundOn ? "Som" : "Som desligado";
 }
 
-soundBtn.addEventListener("click", () => {
-  // "Ativar som" é desbloqueio, não troca de preferência
-  if (!(soundOn && remoteAudio.paused && remoteAudio.srcObject)) soundOn = !soundOn;
+function saveMixer() {
   localStorage.setItem("deixajogar_sound", soundOn ? "on" : "off");
+  localStorage.setItem("deixajogar_mixer", JSON.stringify(volumes));
+  updateSound();
+}
+
+function renderMixer() {
+  soundAll.checked = soundOn;
+  mixerList.classList.toggle("off", !soundOn);
+  mixerList.innerHTML = sounds.length ? "" : `<p class="note">Seu amigo não está enviando nenhum som.</p>`;
+  for (const [, name] of sounds) {
+    const row = document.createElement("div");
+    row.className = "mix";
+    const v = volumeOf(name);
+    row.innerHTML = `
+      <label class="sound switch"><span></span><input type="checkbox" ${v.on ? "checked" : ""} /><i></i></label>
+      <input type="range" min="0" max="1" step="0.05" value="${v.volume}" />`;
+    row.querySelector("span").textContent = name;
+    const [toggle, range] = row.querySelectorAll("input");
+    range.setAttribute("aria-label", `Volume de ${name}`);
+    const change = () => {
+      volumes[name] = { on: toggle.checked, volume: Number(range.value) };
+      saveMixer();
+    };
+    toggle.addEventListener("change", change);
+    range.addEventListener("input", change);
+    mixerList.appendChild(row);
+  }
+}
+
+soundAll.addEventListener("change", () => {
+  soundOn = soundAll.checked;
+  saveMixer();
+  renderMixer();
+});
+soundBtn.addEventListener("click", () => {
+  mixer.hidden = !mixer.hidden;
+  soundBtn.setAttribute("aria-expanded", !mixer.hidden);
+  if (!mixer.hidden) renderMixer();
   updateSound();
 });
 document.addEventListener("pointerup", (e) => {
-  if (soundOn && remoteAudio.srcObject && remoteAudio.paused && e.target !== soundBtn) updateSound();
+  if (lanes.some((el) => el.srcObject && el.paused)) updateSound();
+  if (!mixer.hidden && !mixer.contains(e.target) && e.target !== soundBtn) mixer.hidden = true;
 });
 
 function setPaused(value) {
   paused = value;
   if (paused) {
     releaseVirtualPad();
-    showOverlay("Pausa rapidinha", "O anfitrião escondeu a tela. O jogo volta sozinho quando ele liberar.");
+    showOverlay("Pausa rapidinha", "Seu amigo escondeu a tela. O jogo volta sozinho.");
   } else if (framesDecoded > 0) {
     lastFrameAt = performance.now();
     hideOverlay();
@@ -292,26 +330,24 @@ function teardown() {
   clearTimers();
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
-  if (ws) {
-    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-    ws.close();
-  }
+  offerId = onAnswer = null;
   if (pc) {
-    pc.ontrack = pc.onicecandidate = null;
-    pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
+    pc.ontrack = null;
+    pc.onconnectionstatechange = null;
     pc.close();
   }
-  ws = pc = dc = null;
+  pc = dc = null;
 }
 
 function endSession(title, body) {
   sessionEnded = true;
   teardown();
+  sessionStorage.removeItem("deixajogar_seat");
   setRtcBadge("closed");
   showOverlay(title, body, { hideSpinner: true });
 }
 
-/** Queda involuntária: tenta voltar sozinho enquanto o servidor guarda a autorização. */
+/** Queda involuntária: tenta voltar sozinho enquanto a vaga está guardada. */
 function connectionLost(detail) {
   if (sessionEnded || reconnectTimer) return;
   teardown();
@@ -320,44 +356,24 @@ function connectionLost(detail) {
 
   if (Date.now() - reconnectSince > RECONNECT_WINDOW_MS) {
     showOverlay(
-      "Não foi possível conectar",
-      "Confira sua internet e o Tailscale. No PC do anfitrião, o Firewall do Windows precisa liberar UDP para o DeixaJogar.",
+      everConnected ? "A conexão caiu" : "Não consegui ligar os dois PCs",
+      everConnected
+        ? "Confira sua internet e tente de novo."
+        : "Uma das internets está bloqueando a ligação direta. Tente outra rede: o Wi-Fi no lugar do 4G, ou o contrário.",
       { hideSpinner: true, showRetry: true, detail }
     );
     return;
   }
-  showOverlay("Reconectando...", "A conexão caiu. Voltando para a mesma partida.", {
-    showRetry: true,
-    detail,
-  });
-  const delay = Math.min(500 * 2 ** reconnectTries++, 4000);
-  reconnectTimer = setTimeout(reconnect, delay);
-}
-
-async function reconnect() {
-  reconnectTimer = null;
-  try {
-    const res = await fetch("/api/session", { signal: AbortSignal.timeout(4000) });
-    const { active } = await res.json();
-    if (sessionEnded || ws || reconnectTimer) return;
-    if (!active) {
-      endSession("Sessão encerrada", "Sua autorização terminou. Volte ao lobby para pedir de novo.");
-      return;
-    }
-  } catch (_) {
-    connectionLost("Sem resposta do PC do anfitrião");
-    return;
-  }
-  startWebRTC();
+  showOverlay(everConnected ? "Reconectando..." : "Conectando...", "", { showRetry: everConnected, detail });
+  reconnectTimer = setTimeout(startWebRTC, Math.min(500 * 2 ** reconnectTries++, 4000));
 }
 
 function retryNow() {
   if (sessionEnded) return;
-  teardown();
   reconnectSince = null;
   reconnectTries = 0;
-  showOverlay("Reconectando...", "Voltando para a mesma partida.");
-  reconnect();
+  showOverlay("Reconectando...", "");
+  startWebRTC();
 }
 
 function checkFrames(decoded) {
@@ -367,40 +383,47 @@ function checkFrames(decoded) {
     lastFrameAt = now;
     if (!needsTap && !paused) hideOverlay();
     stalled = false;
-  } else if (!stalled && !paused && !document.hidden && now - lastFrameAt > FRAME_LIMIT_MS) {
+  } else if (
+    !stalled && !paused && !document.hidden &&
+    // Uma janela parada não gera quadros: silêncio só é defeito se a captura caiu ou é das que não param
+    (capture.down || capture.steady || framesDecoded === 0) &&
+    now - lastFrameAt > (capture.down ? 1500 : FRAME_LIMIT_MS)
+  ) {
     stalled = true;
     showOverlay(
       framesDecoded > 0 ? "A imagem parou" : "Conectado, mas sem vídeo",
-      "O PC do anfitrião está tentando recuperar a captura da tela. Isto some sozinho quando a imagem voltar.",
+      "O PC do seu amigo está tentando recuperar a tela. Volta sozinho.",
       { showRetry: true }
     );
   }
 }
 
-function startWebRTC() {
+/** Espera os endereços deste PC. Param de chegar por um instante: segue, sem esperar o aviso final. */
+function gathered(peer) {
+  return new Promise((resolve) => {
+    let quiet = null;
+    setTimeout(resolve, 2000);
+    peer.onicecandidate = ({ candidate }) => {
+      clearTimeout(quiet);
+      if (!candidate) resolve();
+      // O endereço público vem de um servidor de fora e demora mais que os locais
+      else quiet = setTimeout(resolve, candidate.type === "srflx" ? 120 : link.servers.stun.length ? 700 : 120);
+    };
+  });
+}
+
+async function startWebRTC() {
   teardown();
   framesDecoded = 0;
   latency = previousStats = null;
   stalled = false;
-  let remoteDescSet = false;
-  let pendingCandidates = [];
 
-  if (reconnectSince === null) {
-    showOverlay(
-      "Conectando ao PC do anfitrião...",
-      "Preparando o vídeo em tempo real.",
-      { detail: "Iniciando sinalização..." }
-    );
-  }
+  const peer = (pc = new RTCPeerConnection({ iceServers: link.servers.stun.map((urls) => ({ urls })) }));
+  peer.addTransceiver("video", { direction: "recvonly" });
+  // Uma faixa por programa. Só recebe: não pede microfone
+  const audio = lanes.map(() => peer.addTransceiver("audio", { direction: "recvonly" }));
 
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws/signal`);
-
-  pc = new RTCPeerConnection({ iceServers: [] });
-  pc.addTransceiver("video", { direction: "recvonly" });
-  pc.addTransceiver("audio", { direction: "recvonly" }); // só recebe: não pede microfone
-
-  dc = pc.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
+  dc = peer.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
   dc.onopen = () => {
     lastSentJson = "";
   };
@@ -411,123 +434,96 @@ function startWebRTC() {
     } catch (_) {}
   };
 
-  pc.ontrack = (event) => {
+  peer.ontrack = (event) => {
     if (event.track.kind === "video") {
       remoteVideo.srcObject = event.streams[0] || new MediaStream([event.track]);
-      for (const receiver of pc.getReceivers()) {
-        // Mesmo pedido da extensão playout-delay, para navegadores que não a usam
-        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
-        else if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
-      }
+      // Mesmo pedido da extensão playout-delay, para navegadores que não a usam
+      if ("jitterBufferTarget" in event.receiver) event.receiver.jitterBufferTarget = 0;
+      else if ("playoutDelayHint" in event.receiver) event.receiver.playoutDelayHint = 0;
       tryPlayVideo();
     } else {
-      // Elemento separado: junto do vídeo, o navegador atrasaria a imagem para sincronizar
-      remoteAudio.srcObject = new MediaStream([event.track]);
+      // Elementos separados: junto do vídeo, o navegador atrasaria a imagem para sincronizar
+      const lane = audio.indexOf(event.transceiver);
+      lanes[lane].srcObject = new MediaStream([event.track]);
       updateSound();
     }
   };
 
-  pc.onicecandidate = (event) => {
-    if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
-    }
-  };
-
-  const iceDetail = () => `ICE: ${pc.iceConnectionState} · Conn: ${pc.connectionState}`;
-  pc.oniceconnectionstatechange = () => {
-    overlayDetail.textContent = iceDetail();
-  };
-
-  pc.onconnectionstatechange = () => {
-    setRtcBadge(pc.connectionState);
+  peer.onconnectionstatechange = () => {
+    setRtcBadge(peer.connectionState);
     clearTimeout(disconnectedTimer);
-    if (pc.connectionState === "connected") {
+    if (peer.connectionState === "connected") {
       clearTimeout(iceWatchdog);
+      everConnected = true;
       reconnectSince = null;
       reconnectTries = 0;
-      if (framesDecoded === 0) {
-        lastFrameAt = performance.now();
-        if (!needsTap && !paused) {
-          showOverlay(
-            "Conectado! Aguardando primeiro frame...",
-            "Recebendo stream H.264 do anfitrião.",
-            { detail: "Se demorar, confira se o jogo/tela está ativo no PC." }
-          );
-        }
-      }
+      lastFrameAt = performance.now();
+      if (framesDecoded === 0 && !needsTap && !paused) showOverlay("Quase lá...", "");
       clearInterval(statsTimer);
       statsTimer = setInterval(collectStats, 1000);
-    } else if (pc.connectionState === "failed") {
-      connectionLost(iceDetail());
-    } else if (pc.connectionState === "disconnected") {
-      const detail = iceDetail();
-      disconnectedTimer = setTimeout(() => connectionLost(detail), DISCONNECTED_LIMIT_MS);
+    } else if (peer.connectionState === "failed") {
+      connectionLost("Ligação direta recusada");
+    } else if (peer.connectionState === "disconnected") {
+      disconnectedTimer = setTimeout(() => connectionLost("Sem resposta"), DISCONNECTED_LIMIT_MS);
     }
   };
+  iceWatchdog = setTimeout(() => connectionLost("Tempo esgotado"), CONNECT_LIMIT_MS);
 
-  iceWatchdog = setTimeout(() => {
-    showOverlay(
-      "Tempo esgotado na conexão",
-      "A conexão direta WebRTC demorou mais de 15s. Confira se o Firewall do Windows está liberando UDP para o DeixaJogar.",
-      { hideSpinner: true, showRetry: true, detail: iceDetail() }
-    );
-  }, CONNECT_LIMIT_MS);
+  try {
+    const ready = gathered(peer);
+    await peer.setLocalDescription(await peer.createOffer());
+    await ready;
+  } catch (err) {
+    console.warn("Erro ao preparar a conexão:", err);
+    if (pc === peer) connectionLost(String(err));
+    return;
+  }
+  if (pc !== peer) return;
 
-  ws.onopen = async () => {
-    try {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      ws.send(JSON.stringify({ type: "offer", sdp: offer.sdp }));
-    } catch (err) {
-      console.warn("Erro ao criar offer WebRTC:", err);
-      showOverlay("Erro WebRTC", String(err), { hideSpinner: true, showRetry: true });
-    }
+  const offer = (offerId = randomId());
+  onAnswer = async (sdp) => {
+    onAnswer = null;
+    clearInterval(offerTimer);
+    await peer.setRemoteDescription({ type: "answer", sdp });
   };
+  const sendOffer = () => link.send({ type: "offer", token: seat.token, offer, sdp: peer.localDescription.sdp });
+  sendOffer();
+  // Repete se o recado se perder; o outro lado reconhece a repetição
+  offerTimer = setInterval(sendOffer, 2500);
+}
 
-  ws.onmessage = async (event) => {
-    try {
-      const msg = JSON.parse(event.data);
-      if (msg.type === "answer") {
-        await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
-        remoteDescSet = true;
-        for (const c of pendingCandidates) {
-          await applyIceCandidate(c);
-        }
-        pendingCandidates = [];
-      } else if (msg.type === "candidate" && msg.candidate) {
-        if (remoteDescSet) {
-          await applyIceCandidate(msg.candidate);
-        } else {
-          pendingCandidates.push(msg.candidate);
-        }
-      } else if (msg.type === "seat") {
-        controllerNumber = msg.controller;
-      } else if (msg.type === "paused") {
-        setPaused(msg.paused);
-      } else if (msg.type === "encoder_info") {
-        encoderText.textContent = `Encoder: ${msg.encoder}`;
-      } else if (msg.type === "session_ended") {
-        endSession("Sessão encerrada", msg.reason || "O anfitrião encerrou a transmissão.");
-      } else if (msg.type === "replaced") {
-        // Não reconecta: as duas abas ficariam se derrubando
-        endSession("Aberto em outra aba", "Esta partida continua na aba ou aparelho mais recente.");
-      } else if (msg.type === "error") {
-        teardown();
-        showOverlay("Erro no streaming", msg.message, { hideSpinner: true, showRetry: true });
-      }
-    } catch (err) {
-      console.warn("Erro ao processar mensagem de sinalização:", err, event.data);
-    }
-  };
-
-  ws.onclose = () => connectionLost("Sinalização interrompida");
-
-  // Mantém a sinalização viva através do proxy
-  pingTimer = setInterval(() => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "ping", ts: performance.now() }));
-    }
-  }, 5000);
+function onRoomMessage(msg) {
+  // Resposta a um convite antigo, de uma conexão que já foi refeita
+  if (sessionEnded || (msg.offer && msg.offer !== offerId)) return;
+  if (msg.type === "answer") {
+    onAnswer?.(msg.sdp).catch((err) => connectionLost(String(err)));
+  } else if (msg.type === "encoder_info") {
+    encoderText.textContent = msg.encoder;
+  } else if (msg.type === "capture") {
+    capture = msg;
+  } else if (msg.type === "sounds") {
+    sounds = msg.list;
+    updateSound();
+    if (!mixer.hidden) renderMixer();
+  } else if (msg.type === "seat") {
+    controllerNumber = msg.controller;
+  } else if (msg.type === "paused") {
+    setPaused(msg.paused);
+  } else if (msg.type === "retry") {
+    retryNow();
+  } else if (msg.type === "session_ended") {
+    endSession("Fim de jogo", msg.reason || "A partida terminou.");
+  } else if (msg.type === "replaced") {
+    endSession("Aberto em outra janela", "A partida continua na janela mais nova.");
+  } else if (msg.type === "error") {
+    teardown();
+    showOverlay("O PC do seu amigo está se preparando", "Assim que o vídeo dele ficar pronto, você entra.", {
+      showRetry: true,
+      detail: msg.message,
+    });
+    // Continua batendo na porta: isso também segura a vaga enquanto o vídeo é preparado
+    reconnectTimer = setTimeout(startWebRTC, 5000);
+  }
 }
 
 // Estatística de FPS e vigia de vídeo parado
@@ -578,16 +574,14 @@ retryBtn.addEventListener("click", () => {
   retryNow();
 });
 
-// Sair de propósito encerra a sessão na hora, sem esperar o prazo de reconexão
-for (const link of [leaveBtn, backLobbyBtn]) {
-  link.addEventListener("click", (e) => {
-    if (sessionEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
+// Sair de propósito libera a vaga na hora, sem esperar o prazo de reconexão
+for (const btn of [leaveBtn, backLobbyBtn]) {
+  btn.addEventListener("click", (e) => {
     e.preventDefault();
+    if (!sessionEnded && seat) link?.send({ type: "leave", token: seat.token });
     sessionEnded = true;
-    ws.send(JSON.stringify({ type: "leave" }));
-    setTimeout(() => {
-      location.href = "/";
-    }, 150);
+    sessionStorage.removeItem("deixajogar_seat");
+    setTimeout(() => location.assign("index.html"), 200);
   });
 }
 
@@ -682,11 +676,31 @@ document.addEventListener("visibilitychange", () => {
   }
   lastFrameAt = performance.now();
   // Voltou do segundo plano com a conexão caída: não espere o próximo intervalo
-  if (!sessionEnded && !ws) retryNow();
+  if (!sessionEnded && !pc) retryNow();
 });
 window.addEventListener("online", () => {
-  if (!sessionEnded && !ws) retryNow();
+  if (!sessionEnded && !pc) retryNow();
 });
 
 setInterval(sendInput, INPUT_POLL_MS);
-startWebRTC();
+if (!seat) {
+  location.replace("index.html");
+} else {
+  showOverlay("Conectando...", "");
+  link = new RoomLink(seat.code, seat.guest, onRoomMessage);
+  link
+    .open()
+    .then(() => {
+      // O primeiro convite só sai com algum servidor de recados pronto
+      let started = false;
+      const begin = () => {
+        if (!started) {
+          started = true;
+          startWebRTC();
+        }
+      };
+      link.onready = begin;
+      if (link.online) begin();
+    })
+    .catch(() => endSession("Sem conexão", "Confira sua internet e entre de novo com o código."));
+}

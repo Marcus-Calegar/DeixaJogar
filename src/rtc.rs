@@ -1,13 +1,12 @@
-use crate::capture::VideoPipeline;
+use crate::audio;
+use crate::capture::Health;
 use crate::gamepad::{GamepadMessage, Rumble, SequenceGate};
-use crate::state::{AppState, ConnectionEnd, HostEvent};
-use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use crate::state::{AppState, ConnectionEnd, UiEvent};
+use serde::Serialize;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::{debug, info, warn};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -16,7 +15,7 @@ use webrtc::api::{APIBuilder, API};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::network_type::NetworkType;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -67,14 +66,26 @@ pub fn is_usable_ice_ipv4(ip: IpAddr) -> bool {
     }
 }
 
-pub fn sanitize_ice_candidate_init(mut init: RTCIceCandidateInit) -> RTCIceCandidateInit {
-    if init.sdp_mid.as_deref() == Some("") {
-        init.sdp_mid = None;
+/// IPv6 público entra: muitas operadoras dividem o IPv4 entre clientes, e por ele a ligação direta
+/// nem sempre fecha. Endereços locais e temporários de túnel ficam de fora.
+pub fn is_usable_ice_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => is_usable_ice_ipv4(ip),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xE000) == 0x2000,
     }
-    if init.sdp_mline_index.is_none() {
-        init.sdp_mline_index = Some(0);
+}
+
+fn ice_config(stun: &[String]) -> RTCConfiguration {
+    RTCConfiguration {
+        ice_servers: stun
+            .iter()
+            .map(|url| RTCIceServer {
+                urls: vec![url.clone()],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
     }
-    init
 }
 
 pub fn build_webrtc_api() -> Result<API, String> {
@@ -139,8 +150,8 @@ pub fn build_webrtc_api() -> Result<API, String> {
         .map_err(|e| format!("Falha ao registrar playout-delay: {e}"))?;
 
     let mut setting_engine = SettingEngine::default();
-    setting_engine.set_network_types(vec![NetworkType::Udp4]);
-    setting_engine.set_ip_filter(Box::new(is_usable_ice_ipv4));
+    setting_engine.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
+    setting_engine.set_ip_filter(Box::new(is_usable_ice_ip));
 
     let mut registry = Registry::new();
     registry = register_default_interceptors(registry, &mut media_engine)
@@ -165,11 +176,11 @@ fn opus_capability() -> RTCRtpCodecCapability {
 
 /// O som vai em outro `stream` de propósito: no mesmo, o navegador atrasaria o vídeo para
 /// sincronizar os dois.
-pub fn create_audio_track() -> Arc<TrackLocalStaticRTP> {
+pub fn create_audio_track(slot: usize) -> Arc<TrackLocalStaticRTP> {
     Arc::new(TrackLocalStaticRTP::new(
         opus_capability(),
-        "audio".to_owned(),
-        "deixajogar-som".to_owned(),
+        format!("som{slot}"),
+        format!("deixajogar-som{slot}"),
     ))
 }
 
@@ -187,22 +198,20 @@ pub fn create_video_track() -> Arc<TrackLocalStaticRTP> {
     ))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClientSignal {
+#[derive(Debug)]
+pub enum ClientSignal {
     Offer { sdp: String },
-    Candidate { candidate: RTCIceCandidateInit },
-    Ping { ts: f64 },
-    Leave,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ServerSignal {
+pub enum ServerSignal {
     Answer { sdp: String },
-    Candidate { candidate: RTCIceCandidateInit },
-    Pong { ts: f64 },
     EncoderInfo { encoder: String },
+    /// Programas que dá para ouvir, pela faixa de som de cada um.
+    Sounds { list: Vec<(usize, String)> },
+    /// `down`: a captura caiu e está voltando. `steady`: parar de chegar imagem é defeito.
+    Capture { down: bool, steady: bool },
     SessionEnded { reason: String },
     Replaced,
     Seat { controller: usize },
@@ -210,38 +219,28 @@ enum ServerSignal {
     Error { message: String },
 }
 
-pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_token: String) {
-    let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerSignal>();
-
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&msg) {
-                if ws_sender.send(Message::Text(json.into())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
+/// Uma conexão de um amigo, do convite até cair. Os recados vão e vêm pela sala (`room.rs`);
+/// `signals` fechado significa que a sala acabou.
+pub async fn run_peer(
+    state: Arc<AppState>,
+    session_token: String,
+    out_tx: mpsc::UnboundedSender<ServerSignal>,
+    mut signals: mpsc::UnboundedReceiver<ClientSignal>,
+) {
     let api = match build_webrtc_api() {
         Ok(api) => api,
         Err(message) => {
             let _ = out_tx.send(ServerSignal::Error { message });
-            drop(out_tx);
-            let _ = writer_task.await;
             return;
         }
     };
 
-    let pc = match api.new_peer_connection(RTCConfiguration::default()).await {
+    let pc = match api.new_peer_connection(ice_config(&state.config.stun)).await {
         Ok(pc) => Arc::new(pc),
         Err(e) => {
             let _ = out_tx.send(ServerSignal::Error {
                 message: format!("Falha ao criar PeerConnection: {e}"),
             });
-            drop(out_tx);
-            let _ = writer_task.await;
             return;
         }
     };
@@ -252,8 +251,6 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             reason: "Sessão inválida ou encerrada.".to_string(),
         });
         let _ = pc.close().await;
-        drop(out_tx);
-        let _ = writer_task.await;
         return;
     };
 
@@ -271,8 +268,6 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             });
             let _ = pc.close().await;
             state.detach_connection(conn_id).await;
-            drop(out_tx);
-            let _ = writer_task.await;
             return;
         }
     };
@@ -283,21 +278,27 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
         while let Ok((_, _)) = rtp_sender.read(&mut rtcp_buf).await {}
     });
 
-    let audio_track = create_audio_track();
-    match pc
-        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
-        .await
-    {
-        Ok(sender) => {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
-                while sender.read(&mut buf).await.is_ok() {}
-            });
-            state.audio.add_track(Arc::clone(&audio_track)).await;
+    let audio_tracks: Vec<_> = (0..audio::SLOTS).map(create_audio_track).collect();
+    for track in &audio_tracks {
+        match pc
+            .add_track(Arc::clone(track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+        {
+            Ok(sender) => {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1500];
+                    while sender.read(&mut buf).await.is_ok() {}
+                });
+            }
+            // Sem som ainda dá para jogar
+            Err(e) => warn!("Amigo sem uma das faixas de som: {e}"),
         }
-        // Sem som ainda dá para jogar
-        Err(e) => warn!("Convidado sem som: {e}"),
     }
+    state.audio.add_listener(&audio_tracks).await;
+    state.refresh_sounds().await;
+    let mut sounds_rx = state.audio.apps.subscribe();
+    let mut told_sounds = audio::audible(&sounds_rx.borrow_and_update());
+    let _ = out_tx.send(ServerSignal::Sounds { list: told_sounds.clone() });
 
     let _ = out_tx.send(ServerSignal::Seat { controller: slot + 2 });
     let mut media_rx = state.media.subscribe();
@@ -305,24 +306,19 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     let _ = out_tx.send(ServerSignal::Paused { paused: told_paused });
 
     // Inicia ou reutiliza pipeline FFmpeg e conecta o track
-    let encoder_name = {
-        let mut cap_guard = state.capture.lock().await;
-        if cap_guard.is_none() {
-            match VideoPipeline::start(state.capture_settings()).await
-            {
-                Ok(p) => {
-                    *cap_guard = Some(p);
-                }
-                Err(err) => {
-                    warn!("Pipeline de vídeo não pôde iniciar: {err}");
-                    let _ = out_tx.send(ServerSignal::Error { message: err });
-                }
+    let mut health_rx = None;
+    let encoder_name = match state.ensure_capture().await {
+        Ok(()) => match state.capture.lock().await.as_ref() {
+            Some(pipeline) => {
+                pipeline.add_track(Arc::clone(&video_track)).await;
+                health_rx = Some(pipeline.health());
+                Some(pipeline.encoder().label().to_string())
             }
-        }
-        if let Some(pipeline) = cap_guard.as_ref() {
-            pipeline.add_track(Arc::clone(&video_track)).await;
-            Some(pipeline.encoder_name().to_string())
-        } else {
+            None => None,
+        },
+        Err(message) => {
+            warn!("Vídeo não pôde iniciar: {message}");
+            let _ = out_tx.send(ServerSignal::Error { message });
             None
         }
     };
@@ -330,23 +326,10 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     if let Some(encoder) = encoder_name {
         let _ = out_tx.send(ServerSignal::EncoderInfo { encoder });
     }
-
-    // Trickle ICE do servidor para o navegador (sanitizando sdpMid vazio)
-    let out_ice = out_tx.clone();
-    pc.on_ice_candidate(Box::new(move |candidate| {
-        let out_ice = out_ice.clone();
-        Box::pin(async move {
-            if let Some(c) = candidate {
-                if let Ok(init) = c.to_json() {
-                    let sanitized = sanitize_ice_candidate_init(init);
-                    debug!("Enviando ICE candidate: {}", sanitized.candidate);
-                    let _ = out_ice.send(ServerSignal::Candidate {
-                        candidate: sanitized,
-                    });
-                }
-            }
-        })
-    }));
+    if let Some(rx) = health_rx.as_mut() {
+        let h = *rx.borrow_and_update();
+        let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady });
+    }
 
     // DataChannel do controle virtual ("gamepad")
     let state_dc = Arc::clone(&state);
@@ -386,7 +369,7 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                         let mut last = last_emit.lock().await;
                         if last.elapsed() >= Duration::from_millis(33) {
                             *last = Instant::now();
-                            let _ = state_msg.host_tx.send(HostEvent::GamepadState {
+                            let _ = state_msg.ui.send(UiEvent::Gamepad {
                                 controller: slot + 2,
                                 packet,
                             });
@@ -408,6 +391,9 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             match s {
                 RTCPeerConnectionState::Connected => {
                     state_conn.mark_connected(conn_id).await;
+                    if let Some(pipeline) = state_conn.capture.lock().await.as_ref() {
+                        pipeline.refresh_if_still().await;
+                    }
                 }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                     let _ = done_tx_pc
@@ -417,10 +403,6 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             }
         })
     }));
-
-    // Fila de ICE candidates que chegarem antes do set_remote_description
-    let mut pending_candidates: Vec<RTCIceCandidateInit> = Vec::new();
-    let mut remote_desc_set = false;
 
     loop {
         tokio::select! {
@@ -435,6 +417,16 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             _ = done_rx.recv() => {
                 break;
             }
+            Ok(()) = sounds_rx.changed() => {
+                let now = audio::audible(&sounds_rx.borrow_and_update());
+                if now != told_sounds {
+                    told_sounds = now.clone();
+                    let _ = out_tx.send(ServerSignal::Sounds { list: now });
+                }
+            }
+            Some(h) = next_health(&mut health_rx) => {
+                let _ = out_tx.send(ServerSignal::Capture { down: h.down, steady: h.steady });
+            }
             Ok(()) = media_rx.changed() => {
                 let paused = media_rx.borrow_and_update().paused;
                 if paused != told_paused {
@@ -442,32 +434,10 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                     let _ = out_tx.send(ServerSignal::Paused { paused });
                 }
             }
-            maybe_msg = ws_receiver.next() => {
-                let Some(Ok(msg)) = maybe_msg else {
-                    break;
-                };
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
-                    Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
-                };
-
-                let signal: ClientSignal = match serde_json::from_str(&text) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        debug!("Mensagem de sinalização inválida: {e}");
-                        continue;
-                    }
-                };
-
+            signal = signals.recv() => {
                 match signal {
-                    ClientSignal::Ping { ts } => {
-                        let _ = out_tx.send(ServerSignal::Pong { ts });
-                    }
-                    ClientSignal::Leave => {
-                        state.leave_session(conn_id).await;
-                    }
-                    ClientSignal::Offer { sdp } => {
+                    None => break,
+                    Some(ClientSignal::Offer { sdp }) => {
                         let offer = match RTCSessionDescription::offer(sdp) {
                             Ok(o) => o,
                             Err(e) => {
@@ -483,15 +453,6 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                             });
                             continue;
                         }
-                        remote_desc_set = true;
-
-                        for cand in pending_candidates.drain(..) {
-                            let cand = sanitize_ice_candidate_init(cand);
-                            if let Err(e) = pc.add_ice_candidate(cand).await {
-                                warn!("Erro ao aplicar ICE candidate enfileirado: {e}");
-                            }
-                        }
-
                         match pc.create_answer(None).await {
                             Ok(answer) => {
                                 let mut gather_complete = pc.gathering_complete_promise().await;
@@ -536,23 +497,14 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                             }
                         }
                     }
-                    ClientSignal::Candidate { candidate } => {
-                        let candidate = sanitize_ice_candidate_init(candidate);
-                        if remote_desc_set {
-                            if let Err(e) = pc.add_ice_candidate(candidate).await {
-                                warn!("Erro ao adicionar ICE candidate: {e}");
-                            }
-                        } else {
-                            pending_candidates.push(candidate);
-                        }
-                    }
                 }
             }
         }
     }
 
     // Limpeza ao encerrar WebSocket / sessão
-    state.audio.remove_track(&audio_track).await;
+    state.audio.remove_listener(&audio_tracks).await;
+    state.refresh_sounds().await;
     {
         let mut cap_guard = state.capture.lock().await;
         if let Some(pipeline) = cap_guard.as_ref() {
@@ -570,14 +522,16 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     // Só tem efeito se esta ainda for a conexão corrente: solta os botões e abre o prazo de retorno
     state.detach_connection(conn_id).await;
 
-    // Callbacks do PeerConnection ainda seguram cópias de `out_tx`: não espere por elas para sempre
-    drop(out_tx);
-    if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
-        .await
-        .is_err()
-    {
-        writer_task.abort();
+}
+
+async fn next_health(rx: &mut Option<watch::Receiver<Health>>) -> Option<Health> {
+    if let Some(r) = rx {
+        if r.changed().await.is_ok() {
+            return Some(*r.borrow_and_update());
+        }
     }
+    // Captura encerrada ou nunca iniciada: nada mais a avisar
+    std::future::pending().await
 }
 
 /// Leva a vibração do jogo ao navegador do jogador certo. O canal pode perder pacotes, então o
@@ -613,29 +567,6 @@ mod tests {
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 
     #[test]
-    fn test_sanitize_ice_candidate_replaces_empty_sdp_mid() {
-        let raw = RTCIceCandidateInit {
-            candidate: "candidate:1 1 UDP 2130706431 100.64.0.10 50000 typ host".to_string(),
-            sdp_mid: Some("".to_string()),
-            sdp_mline_index: None,
-            username_fragment: None,
-        };
-        let sanitized = sanitize_ice_candidate_init(raw);
-        assert_eq!(sanitized.sdp_mid, None);
-        assert_eq!(sanitized.sdp_mline_index, Some(0));
-
-        let with_mid = RTCIceCandidateInit {
-            candidate: "candidate:2 1 UDP 2130706431 192.168.1.10 50001 typ host".to_string(),
-            sdp_mid: Some("0".to_string()),
-            sdp_mline_index: Some(0),
-            username_fragment: None,
-        };
-        let kept = sanitize_ice_candidate_init(with_mid);
-        assert_eq!(kept.sdp_mid, Some("0".to_string()));
-        assert_eq!(kept.sdp_mline_index, Some(0));
-    }
-
-    #[test]
     fn test_is_usable_ice_ipv4_filters_invalid_and_ipv6() {
         // Válidos: Tailscale (RFC 6598), LAN (RFC 1918) e documentação (RFC 5737)
         assert!(is_usable_ice_ipv4(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))));
@@ -654,6 +585,13 @@ mod tests {
         assert!(!is_usable_ice_ipv4(IpAddr::V6(
             "2804:2488::1".parse().unwrap()
         )));
+    }
+
+    #[test]
+    fn public_ipv6_is_used_but_local_is_not() {
+        let ok = |s: &str| is_usable_ice_ip(s.parse().unwrap());
+        assert!(ok("2001:db8::1") && ok("2804:14c::1") && ok("192.168.1.10"));
+        assert!(!ok("fe80::1") && !ok("::1") && !ok("fd00::1") && !ok("127.0.0.1"));
     }
 
     async fn run_offer_answer_for_profile(fmtp: &str) {
@@ -747,7 +685,7 @@ mod tests {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 5 {
                 let ip: IpAddr = parts[4].parse().expect("IP válido no candidate");
-                assert!(ip.is_ipv4(), "Esperado apenas IPv4, recebeu: {line}");
+                assert!(is_usable_ice_ip(ip), "Endereço que o amigo não alcança: {line}");
             }
         }
 

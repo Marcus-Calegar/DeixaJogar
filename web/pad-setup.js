@@ -102,8 +102,8 @@
     openBtn.style.display = gp ? "" : "none";
     hint.classList.toggle("on", !!gp);
     if (!gp) hint.textContent = idleHint;
-    else if (PadInput.needsSetup(gp)) hint.textContent = "Controle novo por aqui: configure os botões em um minuto.";
-    else hint.textContent = "Controle reconhecido! Você está no Pong da TV, use o analógico.";
+    else if (PadInput.needsSetup(gp)) hint.textContent = "Não conheço esse controle. Configure os botões, leva um minuto.";
+    else hint.textContent = "Controle ligado!";
   }
 
   openBtn.addEventListener("click", start);

@@ -9,24 +9,28 @@ permissions:
 
 jobs:
   windows:
-    name: Windows (clippy + testes)
+    name: Windows (programa de verdade)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup component add clippy
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - name: Sintaxe dos scripts do PowerShell
-        shell: powershell
-        run: |
-          $erros = @()
-          foreach ($f in Get-ChildItem scripts\*.ps1) {
-            $e = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
-            $erros += $e
-          }
-          if ($erros) { $erros | Out-String | Write-Host; exit 1 }
+      - run: cargo test --locked -- --nocapture
+      - run: cargo build --release --locked
+      - run: npm install --no-audit --no-fund
+        working-directory: tests/e2e
+      - run: npx playwright install chromium
+        working-directory: tests/e2e
+      - name: Ensaio completo
+        run: node windows.mjs
+        working-directory: tests/e2e
+        env:
+          DEIXAJOGAR_BIN: ${{ github.workspace }}\target\release\deixajogar.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeixaJogar
+          path: target/release/deixajogar.exe
 
   e2e:
     name: Navegador (ponta a ponta)

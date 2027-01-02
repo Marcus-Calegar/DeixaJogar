@@ -1,75 +1,106 @@
-// Testes ponta a ponta: servidor real + Chromium + vídeo sintético (Linux, com ffmpeg instalado).
+// Testes ponta a ponta: dois "PCs" se encontrando por código, com vídeo sintético.
 // Uso: cargo build && node tests/e2e/run.mjs [filtro]
 import { execSync } from "node:child_process";
 import { createServer } from "node:http";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { Host, chromium, frames, overlay, sleep, until, watching } from "./harness.mjs";
 
 const tests = {
-  async "só o convidado aprovado recebe a autorização"(h) {
-    const spyContext = await h.context();
-    const spy = await h.guest(spyContext, "Bia");
-    const heard = await spy.evaluateHandle(`(() => {
-      const heard = [];
-      const w = new WebSocket("ws://" + location.host + "/ws/lobby");
-      w.onmessage = (e) => heard.push(e.data);
-      return new Promise((r) => (w.onopen = () => r(heard)));
-    })()`);
-    const anaContext = await h.context();
-    const ana = await h.play(anaContext);
+  async "do código à partida, só com cliques"(h) {
+    const code = await h.open();
+    const fixed = readFileSync(new URL("../topic-ABCDEFGH.txt", import.meta.url), "utf8").trim();
+    assert.equal(await h.panel.evaluate(`deriveRoomKeys("ABCDEFGH").then((k) => k.topic)`), fixed, "mesma conta do Rust");
+    assert.match(code, /^[A-HJKMNP-Z2-9]{8}$/);
+    assert.equal((await h.panel.textContent("#codeText")).trim(), code);
+    const page = await h.knock(await h.context());
+    await until("aviso ao amigo", async () => (await page.textContent("#waitTitle")).includes("Falta ele aceitar"));
+    assert.equal(await h.panel.locator(".request strong").textContent(), "Ana quer jogar!");
+    await h.accept();
+    await page.waitForURL("**/play.html");
+    await until("vídeo", () => watching(page));
+    assert.equal(await h.panel.locator(".player strong").textContent(), "Ana");
+    assert.equal(new URL(page.url()).search, "");
 
-    const token = (await anaContext.cookies()).find((c) => c.name === "deixajogar_session");
-    assert.ok(token?.httpOnly && token.sameSite === "Strict");
-    assert.equal(new URL(ana.url()).search, "", "nada de credencial na URL");
-    const messages = await heard.jsonValue();
-    assert.ok(messages.some((m) => m.includes("request_updated")));
-    assert.ok(!messages.join().includes(token.value), "credencial vazou no lobby");
-    assert.ok(!JSON.stringify(await h.state()).includes(token.value));
-    assert.ok(!h.log.includes(token.value), "credencial no log");
-
-    await spy.goto(`${h.url}/play.html`);
-    await until("Bia barrada", async () => (await overlay(spy)) === "Sessão encerrada");
-    assert.ok(await watching(ana));
+    // Quem vê o servidor público não descobre código, nome nem endereço de rede
+    const all = Buffer.concat(h.broker.traffic.map((t) => t.body)).toString("latin1");
+    assert.ok(h.broker.traffic.length >= 4);
+    for (const secret of [code, "Ana", "candidate", "token"]) assert.ok(!all.includes(secret), secret);
   },
 
-  async "cancelar no lobby retira o pedido"(h) {
-    const page = await h.guest(await h.context());
-    await page.reload();
-    await until("espera retomada", () => page.isVisible("#waitModal"));
-    await page.click("#closeModalBtn");
-    await until("fila vazia", async () => (await h.state()).pending_requests.length === 0);
+  async "código errado avisa e código certo ainda funciona"(h) {
+    await h.open();
+    const wrong = h.code[0] === "A" ? `B${h.code.slice(1)}` : `A${h.code.slice(1)}`;
+    const page = await h.knock(await h.context(), "Ana", wrong);
+    await until("não achou", async () => (await page.textContent("#joinError")).includes("Não achei"), 25000);
+    assert.equal((await h.state()).requests.length, 0);
+    await page.fill("#codeInput", "ABC");
+    await page.click("#joinForm [type=submit]");
+    assert.match(await page.textContent("#joinError"), /8 letras/);
   },
 
-  async "recarregar e cair voltam à mesma partida; Sair encerra"(h) {
+  async "recusar e desistir limpam a fila"(h) {
+    await h.open();
+    const ana = await h.knock(await h.context());
+    await h.panel.locator(".request button", { hasText: "Agora não" }).click();
+    await until("recusa", async () => (await ana.textContent("#joinError")).includes("não pode jogar agora"));
+    const bia = await h.knock(await h.context(), "Bia");
+    await until("Bia na fila", async () => (await h.state()).requests.length === 1);
+    await bia.click("#cancelWaitBtn");
+    await until("fila vazia", async () => (await h.state()).requests.length === 0, 4000);
+  },
+
+  async "recarregar e cair voltam à mesma partida; Sair libera a vaga"(h) {
     const page = await h.play(await h.context());
-    const id = (await h.state()).active_session.id;
+    const id = (await h.state()).sessions[0].id;
     await page.reload();
     await until("vídeo após recarregar", () => watching(page));
-
-    await page.evaluate("ws.close()");
-    await until("aviso", async () => (await overlay(page)) === "Reconectando...", 3000);
-    await until("vídeo após queda", () => watching(page));
-
     await page.evaluate("connectionLost('teste')");
-    await page.click("#retryBtn");
-    await until("vídeo após Tentar Novamente", () => watching(page));
-    assert.equal((await h.state()).active_session.id, id);
-
+    await until("vídeo após queda", () => watching(page));
+    // Servidor de recados cair não pode afetar quem já está jogando
+    h.broker.drop();
+    await sleep(600);
+    assert.ok(await watching(page));
+    await page.evaluate("connectionLost('teste')");
+    await until("vídeo após queda dupla", () => watching(page), 15000);
+    assert.equal((await h.state()).sessions[0].id, id);
     await page.click("#leaveBtn");
-    await until("sessão encerrada já", async () => !(await h.state()).active_session, 3000);
+    await until("vaga livre", async () => (await h.state()).sessions.length === 0, 4000);
+    await page.waitForURL("**/index.html");
   },
 
-  async "segunda aba assume sem derrubar a partida"(h) {
-    const context = await h.context();
-    const first = await h.play(context);
-    const second = await context.newPage();
-    await second.goto(`${h.url}/play.html`);
-    await until("vídeo na segunda", () => watching(second));
-    await until("aviso na primeira", async () => (await overlay(first)) === "Aberto em outra aba");
-    await sleep(2500);
-    assert.ok(await watching(second));
-    assert.equal((await h.state()).active_session.connected, true);
+  async "encerrar corta todo mundo e o código morre"(h) {
+    const page = await h.play(await h.context());
+    const code = h.code;
+    await h.panel.click("#closeRoomBtn");
+    await until("aviso", async () => (await overlay(page)) === "Fim de jogo", 4000);
+    await until("captura parada", () => {
+      try {
+        execSync(`pgrep -P ${h.proc.pid}`);
+        return false;
+      } catch (_) {
+        return true;
+      }
+    });
+    await h.panel.click("#hostBtn");
+    await until("código novo", () => h.panel.evaluate(`state.code && state.code !== "${code}"`));
+  },
+
+  async "três amigos jogam juntos com uma captura só"(h) {
+    const pages = [];
+    for (const n of ["Ana", "Bia", "Caio"]) pages.push(await h.play(await h.context(), n));
+    const [ana, bia, caio] = pages;
+    const captures = () => execSync(`pgrep -c -P ${h.proc.pid}`).toString().trim();
+    assert.equal(captures(), "1");
+    assert.deepEqual((await h.state()).sessions.map((s) => [s.guest_name, s.controller]), [["Ana", 2], ["Bia", 3], ["Caio", 4]]);
+    for (const p of [ana, caio]) await p.evaluate("window.samePc = pc");
+    await h.panel.locator(".player", { hasText: "Bia" }).locator("button").click();
+    await until("Bia fora", async () => (await overlay(bia)) === "Fim de jogo", 4000);
+    for (const p of [ana, caio]) {
+      await until("os outros continuam", () => watching(p), 4000);
+      assert.ok(await p.evaluate("window.samePc === pc && pc.connectionState === 'connected'"), "sem reconectar");
+    }
+    assert.equal(captures(), "1");
   },
 
   async "imagem volta rápido quando a captura reinicia"(h) {
@@ -95,33 +126,9 @@ const tests = {
     await until("vídeo de volta", () => watching(page), 12000);
   },
 
-  async "encerrar no painel corta o convidado"(h) {
-    const page = await h.play(await h.context());
-    const panel = await (await h.context()).newPage();
-    await panel.goto(`${h.url}/host.html`);
-    await panel.click("#killBtn");
-    await until("aviso", async () => (await overlay(page)) === "Sessão encerrada", 3000);
-    await sleep(1500);
-    assert.equal((await h.state()).active_session, null);
-    assert.throws(() => execSync(`pgrep -P ${h.proc.pid}`), "FFmpeg deveria ter parado");
-  },
-
-  async "Ctrl+C avisa o convidado e não deixa FFmpeg rodando"(h) {
-    const page = await h.play(await h.context());
-    const panel = await (await h.context()).newPage();
-    await panel.goto(`${h.url}/host.html`);
-    const children = execSync(`pgrep -P ${h.proc.pid}`).toString().trim().split("\n");
-    h.proc.kill("SIGINT");
-    await until("aviso", async () => (await overlay(page)) === "Sessão encerrada", 3000);
-    await until("processo encerrado", () => h.proc.exitCode !== null, 4000);
-    for (const pid of children) assert.throws(() => process.kill(Number(pid), 0), "FFmpeg órfão");
-  },
-
   async "controle na tela completo e acessível em tela cheia"(h) {
     const page = await h.play(await h.context({ viewport: { width: 360, height: 800 } }));
-    const panel = await (await h.context()).newPage();
-    await panel.goto(`${h.url}/host.html`);
-    await until("painel conectado", async () => (await panel.textContent("#hostConnBadge")).includes("Conectado"));
+    await h.panel.evaluate(`window.seen = {}; const original = padActivity; padActivity = (m) => { window.seen = m.packet; original(m); }`);
     await page.click("#toggleVPadBtn");
 
     const covered = () =>
@@ -151,22 +158,21 @@ const tests = {
       await page.mouse.move(b.x + b.width / 2 + dx, b.y + b.height / 2 + dy);
       const during = await page.locator(".virtual-pad").boundingBox();
       assert.deepEqual(during, resting, "o controle não pode pular ao apertar");
-      await until(`${selector} no painel`, () => panel.evaluate(check), 3000);
+      await until(`${selector} no painel`, () => h.panel.evaluate(check), 3000);
       await page.mouse.up();
     };
-    await hold('[data-bit="1"]', 0, 0, `!!document.querySelector('[data-viz-bit="1"].active')`);
-    await hold('[data-trigger="rt"]', 0, 0, `rtBar.style.width === "100%"`);
-    await hold('[data-stick="l"]', 0, -50, `/- 2\\d[.\\d]*px\\)\\)$/.test(lStickDot.style.transform)`);
-    await until("tudo solto", () =>
-      panel.evaluate(`!document.querySelector("[data-viz-bit].active") && rtBar.style.width === "0%"`)
-    );
+    await hold('[data-bit="1"]', 0, 0, "seen.buttons === 1");
+    await hold('[data-trigger="rt"]', 0, 0, "seen.rt === 255");
+    await hold('[data-stick="l"]', 0, -50, "seen.ly < -0.8");
+    await until("tudo solto", () => h.panel.evaluate("!seen.buttons && !seen.rt && !seen.ly"));
   },
 
   async "durante o jogo nada disputa a GPU nem segura quadros"(h) {
     // Com animações permitidas, como em um navegador comum
     const context = await h.context({ reducedMotion: "no-preference" });
-    const page = await h.guest(context);
-    await h.approve();
+    await h.open();
+    const page = await h.knock(context);
+    await h.accept();
     const requested = [];
     page.on("request", (r) => requested.push(r.url()));
     await page.waitForURL("**/play.html");
@@ -195,50 +201,9 @@ const tests = {
     assert.ok(sent.filter((t) => t < 45).length >= 3, `sem repetição rápida: ${sent}`);
   },
 
-  async "sem placa de vídeo o 3D se desliga e tudo funciona"(h) {
-    // O Chromium de teste não tem GPU: é exatamente esse caso
-    const context = await h.context({ reducedMotion: "no-preference" });
-    const lobby = await h.guest(context);
-    await sleep(1500);
-    assert.equal(await lobby.evaluate(`document.body.classList.contains("has-3d")`), false);
-    const panel = await context.newPage();
-    await panel.goto(`${h.url}/host.html`);
-    await until("canvas retirado", async () => (await panel.locator("#padMonitor").count()) === 0);
-    await panel.click('[data-action="approve"]');
-    await until("convidado dentro", async () => !!(await h.state()).active_session);
-  },
-
-  async "lobby em 3D carrega e o painel só desenha quando precisa"(h) {
-    const context = await h.context({ reducedMotion: "no-preference" });
-    await context.addInitScript(() => localStorage.setItem("deixajogar_3d", "sempre"));
-    const errors = [];
-    const lobby = await context.newPage();
-    lobby.on("pageerror", (e) => errors.push(e.message));
-    await lobby.goto(h.url);
-    await until("cena 3D", () => lobby.evaluate(`document.body.classList.contains("has-3d")`), 15000);
-    await lobby.close();
-
-    const panel = await context.newPage();
-    panel.on("pageerror", (e) => errors.push(e.message));
-    await panel.addInitScript(() => {
-      window.draws = 0;
-      const raf = window.requestAnimationFrame.bind(window);
-      window.requestAnimationFrame = (f) => (window.draws++, raf(f));
-    });
-    await panel.goto(`${h.url}/host.html`);
-    await until("controle 3D", () => panel.evaluate("!!window.monitor3d && draws > 0"), 15000);
-    await sleep(1000);
-    await panel.evaluate("draws = 0");
-    await sleep(1000);
-    assert.equal(await panel.evaluate("draws"), 0, "painel parado não pode gastar GPU do jogo");
-    await panel.evaluate(`monitor3d.apply({ buttons: 1, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 })`);
-    await until("desenha ao receber comando", () => panel.evaluate("draws > 0"), 2000);
-    assert.deepEqual(errors, []);
-  },
-
   async "pausa esconde a tela de verdade e volta sozinha"(h) {
     const page = await h.play(await h.context());
-    const id = (await h.state()).active_session.id;
+    const id = (await h.state()).sessions[0].id;
     // Cor média do vídeo recebido: a tela de teste é colorida, a pausa é um azul liso
     const color = () =>
       page.evaluate(() => {
@@ -253,7 +218,7 @@ const tests = {
       });
     assert.ok((await color()) > 60, "antes da pausa a tela aparece");
 
-    await h.post("/api/host/media", { paused: true });
+    await h.panel.evaluate(`post("/api/media", ${JSON.stringify({ paused: true })})`);
     await until("aviso", async () => (await overlay(page)) === "Pausa rapidinha", 3000);
     await until("imagem neutra", async () => (await color()) < 14, 4000);
     const ffmpeg = execSync(`ps -o args= --ppid ${h.proc.pid}`).toString();
@@ -264,69 +229,86 @@ const tests = {
     await until("imagem neutra de novo", async () => (await frames(page)) > 3 && (await color()) < 14);
     assert.equal(await overlay(page), "Pausa rapidinha");
 
-    await h.post("/api/host/media", { paused: false });
+    await h.panel.evaluate(`post("/api/media", ${JSON.stringify({ paused: false })})`);
     await until("jogo de volta", async () => (await watching(page)) && (await color()) > 60, 8000);
-    assert.equal((await h.state()).active_session.id, id);
+    assert.equal((await h.state()).sessions[0].id, id);
   },
 
-  async "três amigos jogam juntos com uma captura só"(h) {
-    const ana = await h.play(await h.context(), "Ana");
-    const bia = await h.play(await h.context(), "Bia");
-    const caio = await h.play(await h.context(), "Caio");
-    const captures = () => execSync(`pgrep -c -P ${h.proc.pid}`).toString().trim();
-    assert.equal(captures(), "1");
-    assert.deepEqual((await h.state()).sessions.map((s) => [s.guest_name, s.controller]), [["Ana", 2], ["Bia", 3], ["Caio", 4]]);
-
-    const panel = await (await h.context()).newPage();
-    await panel.goto(`${h.url}/host.html`);
-    await until("três vagas no painel", async () => (await panel.locator(".seat").count()) === 3);
-    for (const p of [ana, caio]) await p.evaluate("window.samePc = pc");
-    await panel.locator(".seat", { hasText: "Bia" }).locator("button").click();
-    await until("Bia fora", async () => (await overlay(bia)) === "Sessão encerrada", 4000);
-    for (const p of [ana, caio]) {
-      await until("os outros continuam", () => watching(p), 4000);
-      assert.ok(await p.evaluate("window.samePc === pc && pc.connectionState === 'connected'"), "sem reconectar");
-    }
-    assert.equal(captures(), "1");
-
-    // O monitor mostra só o controle escolhido
-    await panel.locator(".seat", { hasText: "Caio" }).click();
-    await caio.evaluate("virtualButtonsMask = 1");
-    await until("A do Caio", () => panel.evaluate(`!!document.querySelector('[data-viz-bit="1"].active')`), 3000);
-    await panel.locator(".seat", { hasText: "Ana" }).click();
-    await sleep(600);
-    assert.ok(!(await panel.evaluate(`!!document.querySelector('[data-viz-bit="1"].active')`)));
-  },
-
-  async "som chega ao convidado e obedece aos botões"(h) {
+  async "som separado por programa, com liga e desliga dos dois lados"(h) {
     const page = await h.play(await h.context());
-    const energy = () =>
-      page.evaluate(`(async () => {
-        let e = 0;
-        (await pc.getStats()).forEach((r) => {
-          if (r.type === "inbound-rtp" && r.kind === "audio") e = r.totalAudioEnergy || 0;
-        });
-        return e;
-      })()`);
-    const growing = async () => {
-      const a = await energy();
-      await sleep(500);
-      return (await energy()) - a > 0.001;
-    };
-    await until("som tocando", growing);
-    assert.equal(await page.evaluate("remoteAudio.paused"), false);
-    await h.post("/api/host/media", { audio: false });
-    await until("anfitrião desligou", async () => !(await growing()), 4000);
-    await h.post("/api/host/media", { audio: true });
-    await until("anfitrião religou", growing, 4000);
-    await h.post("/api/host/media", { paused: true });
-    await until("pausa cala o som", async () => !(await growing()), 4000);
-    await h.post("/api/host/media", { paused: false });
-    await until("jogo de volta", () => watching(page), 8000);
+    // Frequência mais forte em cada faixa: cada programa de teste toca um tom diferente
+    const heard = () =>
+      page.evaluate(async () => {
+        window.ctx ??= new AudioContext();
+        const out = [];
+        for (const [i, el] of lanes.entries()) {
+          if (!el.srcObject) continue;
+          el.probe ??= (() => {
+            const a = ctx.createAnalyser();
+            a.fftSize = 8192;
+            a.smoothingTimeConstant = 0;
+            ctx.createMediaStreamSource(el.srcObject).connect(a);
+            return a;
+          })();
+          const bins = new Float32Array(el.probe.frequencyBinCount);
+          el.probe.getFloatFrequencyData(bins);
+          const top = bins.indexOf(Math.max(...bins));
+          if (bins[top] > -50) out.push([i, Math.round((top * ctx.sampleRate) / 8192 / 20) * 20]);
+        }
+        return out;
+      });
+    const names = () => page.evaluate("sounds.map((s) => s[1])");
+    const same = async (want) => JSON.stringify((await heard()).map((x) => x[1]).sort((a, b) => a - b)) === JSON.stringify(want);
+    await until("só o som do jogo", () => same([440]));
+    assert.deepEqual(await names(), ["Jogo de teste"], "navegador e Discord não vazam sozinhos");
+
+    // Quem mostra libera o navegador
+    const host = (name) => h.panel.locator(".sound", { hasText: name });
+    await host("Google Chrome").click();
+    await until("os dois sons", () => same([440, 1000]));
+
+    // Quem ouve cala só o navegador, e o jogo continua
     await page.click("#soundBtn");
-    assert.equal(await page.evaluate("remoteAudio.muted"), true);
+    const mix = (name) => page.locator(".mix", { hasText: name });
+    await mix("Google Chrome").locator("label").click();
+    const muted = () => page.evaluate(`Object.fromEntries(sounds.map(([i, n]) => [n, lanes[i].muted]))`);
+    assert.deepEqual(await muted(), { "Jogo de teste": false, "Google Chrome": true });
+    await mix("Jogo de teste").locator("input[type=range]").fill("0.3");
     await page.reload();
-    await until("preferência lembrada", () => page.evaluate("remoteAudio.srcObject && remoteAudio.muted"));
+    await until("escolha lembrada", async () => JSON.stringify(await muted()) === '{"Jogo de teste":false,"Google Chrome":true}');
+    assert.equal(await page.evaluate("lanes[sounds.find((s) => s[1] === 'Jogo de teste')[0]].volume"), 0.3);
+    await until("jogo tocando", () => page.evaluate("lanes[sounds.find((s) => s[1] === 'Jogo de teste')[0]].paused === false"));
+
+    // Quem mostra tira de novo: some da lista do amigo e para de ser enviado
+    await host("Google Chrome").click();
+    await until("sumiu da lista", async () => (await names()).length === 1);
+    await until("só o jogo de novo", () => same([440]));
+    await h.panel.evaluate(`post("/api/media", { paused: true })`);
+    await until("pausa cala tudo", () => same([]), 4000);
+  },
+
+  async "escolher uma janela mostra só ela e o som dela"(h) {
+    const page = await h.play(await h.context());
+    const color = () =>
+      page.evaluate(() => {
+        const c = new OffscreenCanvas(1, 1).getContext("2d");
+        c.drawImage(document.getElementById("remoteVideo"), 0, 0, 1, 1);
+        return [...c.getImageData(0, 0, 1, 1).data].slice(0, 3);
+      });
+    const near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 30);
+    await h.panel.click("#sourceBtn");
+    await until("miniaturas", async () => (await h.panel.locator("#picker img:visible").count()) === 3);
+    await h.panel.locator(".pick", { hasText: "Jogo de teste" }).click();
+    await until("janela do jogo", async () => near(await color(), [32, 192, 64]));
+    await until("vídeo corrido", () => watching(page));
+    assert.deepEqual((await h.state()).sounds.filter((a) => a.on).map((a) => a.exe), ["jogo.exe"]);
+    assert.equal(await h.panel.textContent("#sourceName"), "Jogo de teste");
+
+    // "Fonte" manda o tamanho exato da janela
+    await h.panel.click('#resolution button:text("720p")');
+    await until("720p", () => page.evaluate("remoteVideo.videoHeight === 720"));
+    await h.panel.click('#resolution button:text("Fonte")');
+    await until("fonte", () => page.evaluate("remoteVideo.videoWidth === 2560 && remoteVideo.videoHeight === 1440"));
   },
 
   async "controle genérico é configurado no lobby e vibra no jogo"(h) {
@@ -348,7 +330,8 @@ const tests = {
       navigator.getGamepads = () => [pad, null, null, null];
     });
     const lobby = await context.newPage();
-    await lobby.goto(h.url);
+    await lobby.goto(h.guestUrl);
+    await lobby.click("#joinBtn");
     await lobby.click("#padSetupBtn");
     const title = () => lobby.textContent("#padSetupTitle");
     const use = async (expected, apply, release) => {
@@ -393,16 +376,75 @@ const tests = {
     assert.deepEqual([effect.strongMagnitude, effect.weakMagnitude], [1, 0.2]);
   },
 
-  async "qualidade muda no meio do jogo pelo painel"(h) {
+
+  async "120 FPS chegam ao amigo e a qualidade muda ao vivo"(h) {
     const page = await h.play(await h.context());
-    const panel = await (await h.context()).newPage();
-    await panel.goto(`${h.url}/host.html`);
-    await until("checagens", async () => (await panel.locator(".check").count()) >= 4, 12000);
-    await panel.selectOption("#qualitySelect", "fluida");
+    assert.equal(await h.panel.evaluate("state.media.fps"), 120);
+    const args = execSync(`ps -o args= --ppid ${h.proc.pid}`).toString();
+    assert.match(args, /rate=120/);
+    const rate = async () => {
+      const [a, t] = [await frames(page), Date.now()];
+      await sleep(2000);
+      return ((await frames(page)) - a) / ((Date.now() - t) / 1000);
+    };
+    await h.panel.click('#resolution button:text("720p")');
     await until("720p", () => page.evaluate("remoteVideo.videoHeight === 720"));
-    await until("vídeo contínuo", () => watching(page));
-    await panel.selectOption("#qualitySelect", "nitida");
+    await sleep(1000);
+    const fps = await rate();
+    console.log(`    ${fps.toFixed(0)} quadros por segundo decodificados`);
+    assert.ok(fps > (process.env.CI ? 60 : 105), `só ${fps} FPS`);
+    await h.panel.click('#resolution button:text("1080p")');
     await until("1080p", () => page.evaluate("remoteVideo.videoHeight === 1080"));
+    assert.deepEqual(await h.panel.locator("#fps button").allTextContents(), ["120", "144", "240"]);
+  },
+
+  async "3D só liga com placa de vídeo e para quando o jogo começa"(h) {
+    const plain = await (await h.context({ reducedMotion: "no-preference" })).newPage();
+    await plain.goto(h.url);
+    await sleep(1500);
+    assert.equal(await plain.evaluate(`document.body.classList.contains("has-3d")`), false, "sem GPU, sem 3D");
+
+    const context = await h.context({ reducedMotion: "no-preference" });
+    await context.addInitScript(() => {
+      localStorage.setItem("deixajogar_3d", "sempre");
+      window.draws = 0;
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (f) => (window.draws++, raf(f));
+    });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(h.url);
+    await until("cena 3D", () => page.evaluate("!!window.stage3d && draws > 2"), 20000);
+    await page.click("#hostBtn");
+    await sleep(1500);
+    await page.evaluate("draws = 0");
+    await sleep(1000);
+    assert.equal(await page.evaluate("draws"), 0, "na tela do anfitrião a GPU é do jogo");
+    assert.deepEqual(errors, []);
+  },
+
+  async "outro site não mexe no app"(h) {
+    await h.open();
+    const site = createServer((_, res) => res.setHeader("Content-Type", "text/html").end("<h1>outro</h1>")).listen(0);
+    try {
+      const evil = await (await h.context()).newPage();
+      await evil.goto(`http://localhost:${site.address().port}/`);
+      const ws = await evil.evaluate(
+        (u) => new Promise((r) => {
+          const w = new WebSocket(u);
+          w.onopen = () => r("aberto");
+          w.onerror = () => r("recusado");
+        }),
+        `${h.url.replace("http", "ws")}/ws/app`
+      );
+      assert.equal(ws, "recusado");
+      await evil.evaluate((u) => fetch(u, { method: "POST", mode: "no-cors" }), `${h.url}/api/room/close`);
+      await sleep(600);
+      assert.equal((await h.state()).code, h.code);
+    } finally {
+      site.close();
+    }
   },
 
   async "tela maior que 1080p é reduzida"(h) {
@@ -410,52 +452,20 @@ const tests = {
     await until("resolução", () => page.evaluate(`remoteVideo.videoHeight === 1080`));
     assert.equal(await page.evaluate("remoteVideo.videoWidth"), 1920);
   },
-
-  async "outro site não controla o anfitrião"(h) {
-    await h.guest(await h.context());
-    const site = createServer((_, res) => {
-      res.setHeader("Content-Type", "text/html");
-      res.end("<h1>outro site</h1>");
-    }).listen(0);
-    try {
-      const evil = await (await h.context()).newPage();
-      await evil.goto(`http://localhost:${site.address().port}/`);
-      const sockets = await evil.evaluate(
-        (base) =>
-          Promise.all(
-            ["/ws/host", "/ws/lobby"].map(
-              (path) =>
-                new Promise((r) => {
-                  const w = new WebSocket(base.replace("http", "ws") + path);
-                  w.onopen = () => r("aberto");
-                  w.onerror = () => r("recusado");
-                })
-            )
-          ),
-        h.url
-      );
-      assert.deepEqual(sockets, ["recusado", "recusado"]);
-      const [req] = (await h.state()).pending_requests;
-      await evil.evaluate(
-        (url) => fetch(url, { method: "POST", mode: "no-cors" }),
-        `${h.url}/api/host/requests/${req.id}/approve`
-      );
-      assert.equal((await h.state()).active_session, null);
-      assert.equal((await h.state()).pending_requests.length, 1);
-    } finally {
-      site.close();
-    }
-  },
 };
 const environments = {
+  "escolher uma janela mostra só ela e o som dela": { E2E_SCREEN: "2560x1440", DEIXAJOGAR_AUDIO: "tom" },
+  // Três vídeos decodificados por software na mesma máquina: tela pequena para caber na CPU
+  "três amigos jogam juntos com uma captura só": { E2E_SCREEN: "320x180" },
   "tela maior que 1080p é reduzida": { E2E_SCREEN: "2560x1440" },
-  "qualidade muda no meio do jogo pelo painel": { E2E_SCREEN: "1920x1080" },
-  "som chega ao convidado e obedece aos botões": { DEIXAJOGAR_AUDIO: "tom" },
+  "120 FPS chegam ao amigo e a qualidade muda ao vivo": { E2E_SCREEN: "1920x1080" },
+  "som separado por programa, com liga e desliga dos dois lados": { DEIXAJOGAR_AUDIO: "tom" },
 };
 
 const queue = Object.entries(tests).filter(([name]) => name.includes(process.argv[2] ?? ""));
-const browser = await chromium.launch();
-let port = 18100 + (process.pid % 1000) * 20;
+// A mesma permissão que a janela do app usa para o som começar sem clique
+const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
+let port = 18100 + (process.pid % 500) * 20;
 let failed = 0;
 async function worker() {
   for (let next; (next = queue.shift()); ) {
@@ -475,7 +485,8 @@ async function worker() {
     }
   }
 }
-await Promise.all([worker(), worker(), worker()]);
+// Cada cenário codifica e decodifica 120 FPS por software: mais que isto mede a CPU, não o app
+await Promise.all([worker(), worker()]);
 await browser.close();
 console.log(failed ? `${failed} falha(s)` : "Todos os testes ponta a ponta passaram.");
 process.exit(failed ? 1 : 0);

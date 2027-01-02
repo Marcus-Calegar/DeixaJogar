@@ -6,10 +6,21 @@ size=${E2E_SCREEN:-1280x720}
 args=()
 for a in "$@"; do
   case "$a" in
-    h264_nvenc) exit 1 ;;
-    ddagrab=*)
-      tail=${a#*draw_mouse=1}
-      a="testsrc2=size=$size:rate=30${tail#,hwdownload,format=bgra}" ;;
+    h264_nvenc|h264_amf|h264_qsv) exit 1 ;;
+    ddagrab=*|gfxcapture=*)
+      # Tela: barras de teste. Janela: fundo liso cuja cor depende da janela escolhida
+      rate=${a#*framerate=}; rate=${rate%%[:,]*}
+      tail=; case "$a" in *,hwdownload,format=bgra*) tail=${a#*,hwdownload,format=bgra} ;; esac
+      case "$a" in
+        gfxcapture=*)
+          w=${a#*width=}; h=${a#*height=}; size=${w%%:*}x${h%%:*}
+          case "$a" in
+            *hwnd=77*) a="color=c=0x20c040:s=$size:r=$rate$tail" ;;
+            *hwnd=78*) a="color=c=0xc02020:s=$size:r=$rate$tail" ;;
+            *) a="testsrc2=size=$size:rate=$rate$tail" ;;
+          esac ;;
+        *) a="testsrc2=size=$size:rate=$rate$tail" ;;
+      esac ;;
     -i) args+=(-re) ;;
   esac
   args+=("$a")

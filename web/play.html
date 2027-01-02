@@ -5,25 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
   <meta name="theme-color" content="#0b0d22" />
   <title>DeixaJogar — Jogando</title>
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body class="player-body">
   <main class="player-stage" id="playerStage">
     <video id="remoteVideo" autoplay playsinline muted></video>
-    <audio id="remoteAudio" autoplay></audio>
     <div id="overlayMsg" class="player-overlay-msg">
       <div>
         <div class="loader3d" id="overlaySpinner" aria-hidden="true">
           <div class="loader-cube"><i>A</i><i>B</i><i>X</i><i>Y</i><i>▲</i><i>▼</i></div>
         </div>
-        <h2 id="overlayTitle" aria-live="polite">Conectando ao PC do anfitrião...</h2>
-        <p id="overlayBody" class="muted">Preparando o vídeo em tempo real.</p>
+        <h2 id="overlayTitle" aria-live="polite">Conectando...</h2>
+        <p id="overlayBody" class="muted"></p>
         <p id="overlayDetail" class="overlay-detail"></p>
         <div class="overlay-actions">
           <button id="playNowBtn" class="btn btn-success" style="display:none;">Tocar Vídeo</button>
           <button id="retryBtn" class="btn" style="display:none;">Tentar Novamente</button>
-          <a id="backLobbyBtn" href="/" class="btn btn-secondary">Voltar ao Lobby</a>
+          <a id="backLobbyBtn" href="index.html" class="btn btn-secondary">Sair</a>
         </div>
       </div>
     </div>
@@ -74,6 +73,15 @@
     </div>
   </main>
 
+  <!-- Mesa de som: o que você quer ouvir do PC do seu amigo -->
+  <div id="mixer" class="mixer" hidden>
+    <div class="card-head">
+      <h2>O que você ouve</h2>
+      <label class="switch"><input id="soundAll" type="checkbox" aria-label="Ouvir som" /><i></i></label>
+    </div>
+    <div id="mixerList"></div>
+  </div>
+
   <footer class="player-bar">
     <div class="player-stats">
       <span id="rtcBadge" class="badge"><span class="dot"></span> Conectando</span>
@@ -82,14 +90,15 @@
       <span id="encoderText" class="muted"></span>
     </div>
     <div class="player-controls">
-      <button id="soundBtn" class="btn btn-secondary btn-sm">Som ligado</button>
+      <button id="soundBtn" class="btn btn-secondary btn-sm" aria-expanded="false">Som</button>
       <button id="toggleVPadBtn" class="btn btn-secondary btn-sm">Controle na Tela</button>
       <button id="fullscreenBtn" class="btn btn-secondary btn-sm">Tela Cheia</button>
-      <a id="leaveBtn" href="/" class="btn btn-danger btn-sm">Sair</a>
+      <a id="leaveBtn" href="index.html" class="btn btn-danger btn-sm">Sair</a>
     </div>
   </footer>
 
-  <script src="/gamepad.js"></script>
-  <script src="/player.js"></script>
+  <script src="gamepad.js"></script>
+  <script src="room.js"></script>
+  <script src="player.js"></script>
 </body>
 </html>
