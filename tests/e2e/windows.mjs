@@ -54,6 +54,14 @@ try {
   await until("vídeo da tela", () => watching(page), 40000);
   step(`tela inteira ao vivo (${await page.textContent("#encoderText")})`);
 
+  const times = [];
+  for (let i = 0; i < 8; i++) {
+    await page.evaluate("connectionLost('ensaio')");
+    await sleep(200);
+    times.push(await until("reconexão", () => watching(page), 15000));
+  }
+  step(`8 reconexões seguidas, em ${times.map((t) => (t / 1000).toFixed(1)).join(", ")} s`);
+
   await host.panel.evaluate((id) => post("/api/media", { source: ["window", id] }), target.id);
   const color = () =>
     page.evaluate(() => {

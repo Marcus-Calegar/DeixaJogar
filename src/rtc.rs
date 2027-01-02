@@ -587,6 +587,30 @@ mod tests {
         )));
     }
 
+    /// No Windows, falhava: o pacote para a porta fechada derrubava a leitura seguinte.
+    #[tokio::test]
+    async fn a_closed_port_does_not_deafen_the_connection() {
+        use tokio::net::UdpSocket;
+        use webrtc::util::Conn;
+        let closed = {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.local_addr().unwrap()
+        };
+        let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let friend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for _ in 0..3 {
+            let _ = UdpSocket::send_to(&ours, b"alguem ai?", closed).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        friend.send_to(b"oi", ours.local_addr().unwrap()).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), Conn::recv_from(&ours, &mut buf))
+            .await
+            .expect("ficou surdo")
+            .expect("leitura falhou");
+        assert_eq!(&buf[..n], b"oi");
+    }
+
     #[test]
     fn public_ipv6_is_used_but_local_is_not() {
         let ok = |s: &str| is_usable_ice_ip(s.parse().unwrap());

@@ -60,4 +60,5 @@ App de Windows para jogar co-op local à distância. Quem tem o jogo clica em **
 - **`gfxcapture` não gera quadros com a janela parada.** Por isso `Health.steady` e `refresh_if_still`.
 - **`room.js` e `room.rs` fazem a mesma conta.** O valor em `tests/topic-ABCDEFGH.txt` prende os dois.
 - Os `BIT_*` de `gamepad.rs` são os mesmos de `gamepad.js`, `scene.js` e `play.html`.
+- **`vendor/webrtc-util`** corrige a leitura UDP no Windows (`ConnectionReset`). Sem ela, a conexão falha ao acaso.
 - **`webrtc` 0.17:** a 0.20+ mudou de arquitetura; não atualize às cegas.
