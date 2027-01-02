@@ -50,25 +50,25 @@ pub struct Health {
     pub steady: bool,
 }
 
-/// Primeiro codificador que vale tentar: os que já falharam neste PC não são tentados de novo.
-static FIRST_ENCODER: AtomicUsize = AtomicUsize::new(0);
+/// Primeira combinação que vale tentar: as que já falharam neste PC não são tentadas de novo.
+static FIRST_ATTEMPT: AtomicUsize = AtomicUsize::new(0);
 
 impl Shared {
     async fn spawn(&self) -> Result<(Child, Encoder), String> {
         let cfg = self.settings.lock().unwrap().clone();
         let steady = is_steady(&cfg);
-        let first = if cfg.blank { ENCODERS.len() - 1 } else { FIRST_ENCODER.load(Ordering::SeqCst) };
+        let first = if cfg.blank { ATTEMPTS.len() - 1 } else { FIRST_ATTEMPT.load(Ordering::SeqCst) };
         let mut errors = Vec::new();
-        for (i, encoder) in ENCODERS.into_iter().enumerate().skip(first) {
-            match self.spawn_with(encoder, &cfg).await {
+        for (i, attempt) in ATTEMPTS.into_iter().enumerate().skip(first) {
+            match self.spawn_with(attempt, &cfg).await {
                 Ok(child) => {
                     if !cfg.blank {
-                        FIRST_ENCODER.store(i, Ordering::SeqCst);
+                        FIRST_ATTEMPT.store(i, Ordering::SeqCst);
                     }
                     self.health.send_replace(Health { down: false, steady });
-                    return Ok((child, encoder));
+                    return Ok((child, attempt.1));
                 }
-                Err(e) => errors.push(format!("{}: {e}", encoder.label())),
+                Err(e) => errors.push(format!("{attempt:?}: {e}")),
             }
         }
         self.health.send_replace(Health { down: true, steady });
@@ -76,9 +76,9 @@ impl Shared {
     }
 
     /// Pronto assim que o primeiro pacote chega; falha assim que o processo cai.
-    async fn spawn_with(&self, encoder: Encoder, cfg: &CaptureSettings) -> Result<Child, String> {
+    async fn spawn_with(&self, attempt: (Grab, Encoder), cfg: &CaptureSettings) -> Result<Child, String> {
         let before = self.packets.load(Ordering::SeqCst);
-        let mut child = spawn_ffmpeg(self.port, encoder, cfg)?;
+        let mut child = spawn_ffmpeg(self.port, attempt, cfg)?;
         for _ in 0..75 {
             tokio::time::sleep(Duration::from_millis(20)).await;
             if let Ok(Some(status)) = child.try_wait() {
@@ -170,7 +170,23 @@ pub enum Encoder {
     Cpu,
 }
 
-const ENCODERS: [Encoder; 4] = [Encoder::Nvidia, Encoder::Amd, Encoder::Intel, Encoder::Cpu];
+/// De onde vem a imagem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grab {
+    /// Captura moderna, pela placa de vídeo.
+    Gpu,
+    /// Método antigo do Windows: lento, mas funciona sem placa ou com driver quebrado.
+    Gdi,
+}
+
+/// Combinações na ordem em que são tentadas.
+const ATTEMPTS: [(Grab, Encoder); 5] = [
+    (Grab::Gpu, Encoder::Nvidia),
+    (Grab::Gpu, Encoder::Amd),
+    (Grab::Gpu, Encoder::Intel),
+    (Grab::Gpu, Encoder::Cpu),
+    (Grab::Gdi, Encoder::Cpu),
+];
 
 impl Encoder {
     pub fn label(self) -> &'static str {
@@ -220,7 +236,24 @@ fn capture_filter(cfg: &CaptureSettings) -> String {
     )
 }
 
-pub fn build_ffmpeg_args(port: u16, encoder: Encoder, cfg: &CaptureSettings) -> Vec<String> {
+/// Entrada do `gdigrab`. Só alcança a tela principal e janelas.
+fn gdi_input(cfg: &CaptureSettings) -> Vec<String> {
+    let target = match cfg.source.kind {
+        Kind::Screen => "desktop".to_string(),
+        Kind::Window => format!("hwnd={}", cfg.source.id),
+    };
+    let fps = cfg.fps.to_string();
+    ["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps, "-i", &target]
+        .map(String::from)
+        .to_vec()
+}
+
+fn input_args(grab: Grab, encoder: Encoder, cfg: &CaptureSettings) -> Vec<String> {
+    if grab == Grab::Gdi {
+        let (w, h) = cfg.source.fit(cfg.max_height);
+        let scale = ["-vf".to_string(), format!("scale={w}:{h}:flags=fast_bilinear")];
+        return [gdi_input(cfg), scale.to_vec()].concat();
+    }
     let mut input = capture_filter(cfg);
     if !encoder.reads_gpu() {
         input += ",hwdownload,format=bgra";
@@ -230,6 +263,14 @@ pub fn build_ffmpeg_args(port: u16, encoder: Encoder, cfg: &CaptureSettings) -> 
             input += ",format=nv12";
         }
     }
+    vec!["-f".into(), "lavfi".into(), "-i".into(), input]
+}
+
+pub fn build_ffmpeg_args(
+    port: u16,
+    (grab, encoder): (Grab, Encoder),
+    cfg: &CaptureSettings,
+) -> Vec<String> {
     let gop = cfg.fps / 2; // meio segundo para se recuperar de uma perda
     let (bitrate, bufsize) = (&cfg.bitrate, burst_limit(&cfg.bitrate));
     let tail = format!(
@@ -237,16 +278,16 @@ pub fn build_ffmpeg_args(port: u16, encoder: Encoder, cfg: &CaptureSettings) -> 
          -fps_mode passthrough -flush_packets 1 -f rtp rtp://127.0.0.1:{port}?pkt_size=1200",
         encoder.args()
     );
-    "-hide_banner -loglevel warning -f lavfi -i"
+    "-hide_banner -loglevel warning"
         .split(' ')
         .map(String::from)
-        .chain([input])
+        .chain(input_args(grab, encoder, cfg))
         .chain(tail.split_whitespace().map(String::from))
         .collect()
 }
 
 /// Um quadro pequeno em JPEG para a pessoa reconhecer a tela ou a janela.
-pub fn thumbnail_args(source: &Source) -> Vec<String> {
+pub fn thumbnail_args(source: &Source, grab: Grab) -> Vec<String> {
     let small = CaptureSettings {
         program: String::new(),
         fps: 30,
@@ -255,11 +296,18 @@ pub fn thumbnail_args(source: &Source) -> Vec<String> {
         source: source.clone(),
         blank: false,
     };
-    let input = format!("{},hwdownload,format=bgra", capture_filter(&small));
-    ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &input]
-        .into_iter()
-        .chain("-frames:v 1 -vf scale=-2:180 -q:v 5 -f mjpeg -".split(' '))
+    let input = match grab {
+        Grab::Gpu => {
+            let filter = format!("{},hwdownload,format=bgra", capture_filter(&small));
+            vec!["-f".into(), "lavfi".into(), "-i".into(), filter]
+        }
+        Grab::Gdi => gdi_input(&small),
+    };
+    ["-hide_banner", "-loglevel", "error"]
         .map(String::from)
+        .into_iter()
+        .chain(input)
+        .chain("-frames:v 1 -vf scale=-2:180 -q:v 5 -f mjpeg -".split(' ').map(String::from))
         .collect()
 }
 
@@ -503,11 +551,11 @@ impl VideoPipeline {
     }
 }
 
-fn spawn_ffmpeg(port: u16, encoder: Encoder, cfg: &CaptureSettings) -> Result<Child, String> {
+fn spawn_ffmpeg(port: u16, attempt: (Grab, Encoder), cfg: &CaptureSettings) -> Result<Child, String> {
     let args = if cfg.blank {
         build_blank_args(port)
     } else {
-        build_ffmpeg_args(port, encoder, cfg)
+        build_ffmpeg_args(port, attempt, cfg)
     };
     let mut cmd = Command::new(&cfg.program);
     cmd.kill_on_drop(true)
@@ -525,7 +573,7 @@ fn spawn_ffmpeg(port: u16, encoder: Encoder, cfg: &CaptureSettings) -> Result<Ch
         const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
         cmd.creation_flags(
             CREATE_NO_WINDOW
-                | if encoder != Encoder::Cpu {
+                | if attempt.1 != Encoder::Cpu {
                     HIGH_PRIORITY_CLASS
                 } else {
                     ABOVE_NORMAL_PRIORITY_CLASS
@@ -577,13 +625,13 @@ mod tests {
 
     #[test]
     fn every_encoder_is_tuned_for_low_latency() {
-        for e in ENCODERS {
-            let a = build_ffmpeg_args(5004, e, &cfg(Kind::Screen, true, 1080, 1080)).join(" ");
+        for (grab, e) in ATTEMPTS {
+            let a = build_ffmpeg_args(5004, (grab, e), &cfg(Kind::Screen, true, 1080, 1080)).join(" ");
             for part in ["framerate=120", "-g 60", "-bf 0", "-maxrate 20000k", "-bufsize 2000k", "-fps_mode passthrough"] {
                 assert!(a.contains(part), "{e:?} sem {part}: {a}");
             }
             assert!(a.ends_with("rtp://127.0.0.1:5004?pkt_size=1200"), "{a}");
-            assert_eq!(a.contains("hwdownload"), !e.reads_gpu(), "{a}");
+            assert_eq!(a.contains("hwdownload"), grab == Grab::Gpu && !e.reads_gpu(), "{a}");
         }
         assert_eq!(burst_limit("10M"), "1000k");
         assert_eq!(burst_limit("estranho"), "estranho");
@@ -592,9 +640,11 @@ mod tests {
     #[test]
     fn a_window_is_captured_alone() {
         let c = cfg(Kind::Window, false, 1440, 1080);
-        let a = build_ffmpeg_args(1, Encoder::Nvidia, &c).join(" ");
+        let a = build_ffmpeg_args(1, (Grab::Gpu, Encoder::Nvidia), &c).join(" ");
         assert!(a.contains("gfxcapture=hwnd=4242:max_framerate=120:width=1920:height=1080"), "{a}");
         assert!(!a.contains("ddagrab"), "a tela inteira não pode vazar: {a}");
+        let old = build_ffmpeg_args(1, (Grab::Gdi, Encoder::Cpu), &c).join(" ");
+        assert!(old.contains("-i hwnd=4242") && !old.contains("desktop"), "{old}");
         assert!(!is_steady(&c));
     }
 
@@ -602,9 +652,9 @@ mod tests {
     fn screens_use_the_right_path() {
         assert!(is_steady(&cfg(Kind::Screen, true, 1080, 0)));
         let reduced = cfg(Kind::Screen, true, 2160, 1080);
-        assert!(build_ffmpeg_args(1, Encoder::Amd, &reduced).join(" ").contains("hmonitor=4242"));
+        assert!(build_ffmpeg_args(1, (Grab::Gpu, Encoder::Amd), &reduced).join(" ").contains("hmonitor=4242"));
         let second = cfg(Kind::Screen, false, 1080, 0);
-        assert!(build_ffmpeg_args(1, Encoder::Cpu, &second).join(" ").contains("hmonitor=4242"));
+        assert!(build_ffmpeg_args(1, (Grab::Gpu, Encoder::Cpu), &second).join(" ").contains("hmonitor=4242"));
     }
 
     fn rtp(seq: u16, ts: u32, ssrc: u32) -> Vec<u8> {

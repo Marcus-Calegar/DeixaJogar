@@ -1,6 +1,7 @@
 // Ensaio em Windows de verdade: o executável final, download e driver reais, captura real de tela e
 // janela, e os servidores públicos reais. Roda no GitHub Actions (precisa de internet).
-import { spawn, execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { Host, chromium, overlay, sleep, until, watching } from "./harness.mjs";
 
@@ -32,6 +33,16 @@ try {
   const target = list.find((s) => s.title.startsWith("Jogo de Ensaio"));
   assert.ok(target, "a janela do jogo não apareceu na lista");
   step("lista de telas e janelas");
+
+  // A captura moderna exige placa de vídeo. Aqui não há, então vale a simulada do Windows (WARP):
+  // confere se as opções do gfxcapture existem e pegam a janela certa.
+  const ffmpeg = join(host.env.DEIXAJOGAR_DATA, "ffmpeg.exe");
+  for (const adapter of ["0", "1"]) {
+    const filter = `gfxcapture=hwnd=${target.id}:max_framerate=120:width=640:height=456:resize_mode=scale_aspect,hwdownload,format=bgra,scale=1:1`;
+    const run = spawnSync(ffmpeg, ["-hide_banner", "-loglevel", "error", "-init_hw_device", `d3d11va=gpu:${adapter}`, "-filter_hw_device", "gpu",
+      "-f", "lavfi", "-i", filter, "-frames:v", "3", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { timeout: 15000 });
+    console.log(`        gfxcapture na placa ${adapter}: saída ${run.status}, cor ${JSON.stringify([...run.stdout.slice(-3)])} ${run.stderr.toString().trim().split("\n")[0].slice(0, 160)}`);
+  }
 
   const page = await host.knock(await host.context());
   await host.accept();

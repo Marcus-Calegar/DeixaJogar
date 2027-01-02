@@ -1,6 +1,6 @@
 //! Ponte entre a janela do app e o motor. Tudo aqui é local; ver `security.rs`.
 use crate::config::{MAX_FPS, MIN_FPS};
-use crate::capture::thumbnail_args;
+use crate::capture::{thumbnail_args, Grab};
 use crate::security;
 use crate::setup::{self, Part};
 use crate::sources::{self, Kind, Source};
@@ -187,13 +187,15 @@ async fn thumbnail(State(state): State<Arc<AppState>>, Path((kind, id)): Path<(K
     // Poucas por vez: o jogo está rodando neste PC
     static TURN: Semaphore = Semaphore::const_new(2);
     let _turn = TURN.acquire().await;
-    let output = setup::quiet(program).args(thumbnail_args(&source)).output();
-    match tokio::time::timeout(Duration::from_secs(4), output).await {
-        Ok(Ok(out)) if out.stdout.starts_with(&[0xFF, 0xD8]) => {
-            ([(header::CONTENT_TYPE, "image/jpeg")], out.stdout).into_response()
+    for grab in [Grab::Gpu, Grab::Gdi] {
+        let output = setup::quiet(&program).args(thumbnail_args(&source, grab)).output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), output).await {
+            if out.stdout.starts_with(&[0xFF, 0xD8]) {
+                return ([(header::CONTENT_TYPE, "image/jpeg")], out.stdout).into_response();
+            }
         }
-        _ => StatusCode::NO_CONTENT.into_response(),
     }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
