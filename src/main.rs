@@ -50,13 +50,15 @@ async fn main() {
     let url = format!("http://{addr}/");
     println!("DeixaJogar em {url}");
     info!("Janela em {url}");
-    let window = state.config.window.then(|| window::open(&url, &state.config.data_dir)).flatten();
+    if state.config.window {
+        window::open(&url, &state.config.data_dir);
+    }
 
     let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::select! {
         result = async { server.await } => result.expect("servidor local"),
         _ = tokio::signal::ctrl_c() => {}
-        _ = window::wait_closed(&state, window), if state.config.window => {}
+        _ = window::wait_closed(&state), if state.config.window => {}
     }
     state.close_room().await;
 }

@@ -309,7 +309,7 @@ function connectApp() {
       renderSetup();
       renderMedia();
       renderSounds();
-      document.title = state.requests.length ? `(${state.requests.length}) Querem jogar!` : "DeixaJogar";
+      document.title = state.requests.length ? `DeixaJogar (${state.requests.length}) — Querem jogar!` : "DeixaJogar";
     } else if (msg.type === "knock") {
       knockSound();
     } else if (msg.type === "gamepad") {

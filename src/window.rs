@@ -1,7 +1,7 @@
 //! A janela do app: o Edge (que já vem no Windows) em modo aplicativo, sem abas nem endereço.
 use crate::state::AppState;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -57,8 +57,7 @@ pub fn tie_children_to_app() {
 #[cfg(not(windows))]
 pub fn tie_children_to_app() {}
 
-/// Devolve o processo da janela, quando é nosso.
-pub fn open(url: &str, data_dir: &Path) -> Option<Child> {
+pub fn open(url: &str, data_dir: &Path) {
     let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
     let apps = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"];
     let browser = apps.iter().find_map(|app| {
@@ -68,7 +67,6 @@ pub fn open(url: &str, data_dir: &Path) -> Option<Child> {
             .map(|r| Path::new(&r).join(app))
             .find(|p| p.is_file())
     });
-    let ours = browser.is_some();
     let result = match browser {
         Some(exe) => Command::new(exe)
             .arg(format!("--app={url}"))
@@ -84,13 +82,54 @@ pub fn open(url: &str, data_dir: &Path) -> Option<Child> {
         None if cfg!(windows) => Command::new("cmd").args(["/C", "start", "", url]).spawn(),
         None => Command::new("xdg-open").arg(url).spawn(),
     };
-    match result {
-        Ok(child) => ours.then_some(child),
-        Err(e) => {
-            warn!("Não consegui abrir a janela ({e}). Abra {url} no navegador.");
-            None
-        }
+    if let Err(e) = result {
+        warn!("Não consegui abrir a janela ({e}). Abra {url} no navegador.");
     }
+}
+
+/// Pergunta ao Windows se a janela do app ainda existe, mesmo minimizada. O processo do navegador não
+/// serve de prova: ele entrega a janela a outro, ou continua vivo depois de fechada.
+#[cfg(windows)]
+fn is_on_screen() -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    };
+    unsafe extern "system" fn check(w: HWND, found: LPARAM) -> i32 {
+        let (mut class, mut title) = ([0u16; 64], [0u16; 128]);
+        // SAFETY: os tamanhos informados são os dos próprios vetores.
+        let (c, t) = unsafe {
+            if IsWindowVisible(w) == 0 {
+                return 1;
+            }
+            (
+                GetClassNameW(w, class.as_mut_ptr(), class.len() as i32),
+                GetWindowTextW(w, title.as_mut_ptr(), title.len() as i32),
+            )
+        };
+        let text = |v: &[u16], n: i32| String::from_utf16_lossy(&v[..n.max(0) as usize]);
+        if text(&class, c).starts_with("Chrome_WidgetWin") && is_our_title(&text(&title, t)) {
+            // SAFETY: aponta para o `bool` de quem chamou, vivo durante toda a busca.
+            unsafe { *(found as *mut bool) = true };
+            return 0;
+        }
+        1
+    }
+    let mut found = false;
+    // SAFETY: a função acima tem a assinatura pedida e só roda durante esta chamada.
+    unsafe { EnumWindows(Some(check), &raw mut found as LPARAM) };
+    found
+}
+
+#[cfg(not(windows))]
+fn is_on_screen() -> bool {
+    false
+}
+
+/// Todas as páginas do app começam assim; a do GitHub, aberta no navegador, não.
+#[cfg(any(windows, test))]
+fn is_our_title(title: &str) -> bool {
+    title.starts_with("DeixaJogar")
 }
 
 /// O app só se encerra com certeza de que ninguém o está usando. Página sem contato não basta: ela
@@ -98,16 +137,15 @@ pub fn open(url: &str, data_dir: &Path) -> Option<Child> {
 fn is_abandoned(pages: usize, window_open: Option<bool>, playing: bool, quiet: Duration) -> bool {
     pages == 0
         && match window_open {
-            // O processo da janela é nosso: enquanto ele viver, a janela está lá
             Some(open) => !open && quiet > Duration::from_secs(4),
-            // Aberta em um navegador que não controlamos: só o tempo diz, e sem partida em curso
+            // Nunca vimos a janela (outro navegador): só o tempo diz, e sem partida em curso
             None => !playing && quiet > Duration::from_secs(600),
         }
 }
 
 /// Termina quando a janela é fechada.
-pub async fn wait_closed(state: &AppState, mut window: Option<Child>) {
-    let started = Instant::now();
+pub async fn wait_closed(state: &AppState) {
+    let mut window_seen = false;
     let mut seen = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -115,12 +153,9 @@ pub async fn wait_closed(state: &AppState, mut window: Option<Child>) {
         if pages > 0 {
             seen = Instant::now();
         }
-        let mut open = window.as_mut().map(|w| matches!(w.try_wait(), Ok(None)));
-        // O navegador às vezes entrega a janela a um processo que já existia e sai na hora
-        if open == Some(false) && started.elapsed() < Duration::from_secs(20) {
-            window = None;
-            open = None;
-        }
+        let on_screen = is_on_screen();
+        window_seen |= on_screen;
+        let open = window_seen.then_some(on_screen);
         let playing = !state.sessions.read().await.is_empty();
         if is_abandoned(pages, open, playing, seen.elapsed()) {
             info!("Janela fechada.");
@@ -142,5 +177,20 @@ mod tests {
         assert!(!is_abandoned(0, Some(false), false, Duration::from_secs(2)), "recarregando");
         assert!(is_abandoned(0, Some(false), true, Duration::from_secs(5)), "fechou a janela");
         assert!(is_abandoned(0, None, false, long));
+    }
+
+    /// Se uma página mudar de título, o app deixaria de reconhecer a própria janela.
+    #[test]
+    fn every_page_is_recognized_as_ours() {
+        for page in [include_str!("../web/index.html"), include_str!("../web/play.html")] {
+            let title = page.split("<title>").nth(1).unwrap().split('<').next().unwrap();
+            assert!(is_our_title(title), "{title}");
+        }
+        for script in [include_str!("../web/app.js"), include_str!("../web/player.js")] {
+            for line in script.lines().filter(|l| l.contains("document.title =")) {
+                assert_eq!(line.matches("\"DeixaJogar").count() + line.matches("`DeixaJogar").count(), 2, "{line}");
+            }
+        }
+        assert!(!is_our_title("GitHub - Marcus-Calegar/DeixaJogar"));
     }
 }
