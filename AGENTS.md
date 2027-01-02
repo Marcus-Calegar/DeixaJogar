@@ -27,6 +27,8 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
 | `src/api.rs` | Rotas REST e WebSockets (`axum 0.8`) | Novos endpoints, fluxo de aprovação/recusa, headers |
 | `src/games.rs` | Descoberta de jogos Steam + `games.json` | Novos launchers (Epic/GOG), filtros, `launch_game` |
 | `src/capture.rs` | Pipeline FFmpeg (`ddagrab` + `h264_nvenc` / `libx264`) | Resolução, codec, GOP, bitrate, reinício automático, áudio futuro |
+| `src/audio.rs` | Som do jogo: WASAPI loopback, Opus e distribuição | Bitrate, tamanho do bloco, fonte |
+| `src/diagnostics.rs` | Checagem de FFmpeg, NVENC, driver, Tailscale e firewall | Novas dependências e textos de correção |
 | `src/requests.rs` | Fila de pedidos, segredo de cada pedido, expiração e cancelamento | Prazo e tamanho da fila |
 | `src/security.rs` | Validação de `Host`/`Origin` e cabeçalhos de proteção | Regras contra CSRF e DNS rebinding |
 | `src/rtc.rs` | Negociação WebRTC (`webrtc 0.17`), ICE IPv4 e DataChannel `"gamepad"` | Perfis H.264/Opus, `SettingEngine`, canais de dados (ex.: rumble) |
@@ -34,9 +36,11 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
 | `web/index.html` + `web/lobby.js` | Página do lobby (convidado) | Textos, filtros, visual dos cards de jogos, fluxo de espera |
 | `web/play.html` + `web/player.js` | Player WebRTC (estilo YouTube) | Controles na tela, overlay, métricas, reconexão |
 | `web-host/host.html` + `web-host/host.js` | Painel do Anfitrião (somente local) | Alerta sonoro, controles de sessão, visualizador do Controle 2 |
+| `web/gamepad.js` + `web/pad-setup.js` | Leitura de qualquer controle e assistente de configuração | Mapeamentos, passos do assistente |
 | `web/scene.js` | Cena 3D do lobby e controle 3D do painel (three.js em `web/vendor/`) | Modelos, luz, câmera, minijogo da TV |
 | `web/styles.css` | Visual das três páginas e layout responsivo (`100dvh`) | Cores, tipografia, responsividade mobile |
 | `src/api_tests.rs` + `tests/e2e/` | Testes das rotas e ponta a ponta (servidor real + Chromium) | Novo cenário para cada defeito corrigido |
+| `scripts/liberar-firewall.ps1` | Regra de firewall restrita e reversível | Redes permitidas |
 | `scripts/start-host.ps1` | Script de execução local (lê `.env`) | Automação de inicialização no Windows |
 | `.env.example` | Modelo de variáveis de ambiente | Documentar toda nova env var adicionada em `src/config.rs` |
 | `ROADMAP.md` | Estado, falhas conhecidas e próximos passos | Atualizar sempre que corrigir um bug ou concluir um objetivo |
@@ -65,10 +69,13 @@ O projeto foi organizado em módulos pequenos e frontend sem build para facilita
    - **Mobile CSS:** preserve `height: 100dvh` e os botões de recuperação no overlay de `/play.html` para que o usuário nunca fique preso no celular.
    - **Latência é o objetivo do projeto:** nada de 3D, animação ou desfoque em `/play.html` com o vídeo rodando. No painel, o 3D só desenha quando o controle muda (ele usa a GPU do jogo). Meça antes e depois com `node tests/e2e/latency.mjs`.
    - **Exibição imediata:** mantenha a extensão `playout-delay` (`src/capture.rs` e `src/rtc.rs`) e a leitura do controle a cada 4 ms em `web/player.js`.
+   - **Som em `stream` separado:** nunca junte áudio e vídeo no mesmo `stream`/elemento, ou o navegador atrasa a imagem para sincronizar.
+   - **Pausa de privacidade:** com `media.paused`, a tela não pode ser lida (`build_blank_args`). Toda troca de captura passa por `reconfigure`, que fecha a passagem antes.
+   - **Vagas:** cada sessão tem um `controller` (2 a 4) e só mexe no próprio controle virtual.
    - **Reinício do FFmpeg:** passe todo RTP por `RtpContinuity`. Sem numeração contínua o navegador congela a imagem por dezenas de segundos.
    - **Conexão x sessão:** cada WebSocket tem um id. Só a conexão corrente mexe no controle ou na sessão; uma queda mantém a autorização por `DEIXAJOGAR_RECONNECT_SECS`.
    - **Controle:** os pacotes levam `seq` e o servidor solta tudo após 300 ms de silêncio. Mantenha o envio periódico em `web/player.js`.
-   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/player.js`, `web/scene.js`, `web/play.html` e `web-host/host.html`.
+   - **Sincronia de bitmask:** as constantes `BIT_*` em `src/gamepad.rs` devem permanecer idênticas aos bits usados em `web/gamepad.js`, `web/scene.js`, `web/play.html` e `web-host/host.html`.
 5. **Atualização contínua:**
    - Sempre que adicionar variável de ambiente, atualize `.env.example` e `README.md`.
    - Sempre que resolver uma falha conhecida ou concluir uma etapa, atualize **`ROADMAP.md`**.

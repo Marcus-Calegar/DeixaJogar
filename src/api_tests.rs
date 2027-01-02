@@ -138,8 +138,10 @@ async fn other_sites_cannot_drive_the_host_panel() {
         assert_eq!(s.approve(&id, &evil).await.status, 403, "{origin}");
         let stop = s.send("POST", "/api/host/session/stop", &evil, "").await;
         assert_eq!(stop.status, 403, "{origin}");
+        let media = s.send("POST", "/api/host/media", &evil, r#"{"paused":false}"#).await;
+        assert_eq!(media.status, 403, "{origin}");
     }
-    assert!(s.state.session_info().await.is_none());
+    assert!(s.state.sessions_info().await.is_empty());
 
     let own = format!("http://{}", s.addr);
     assert_eq!(s.ws("/ws/host", &[("Origin", &own)]).await, 101);
@@ -190,7 +192,7 @@ async fn only_the_approved_guest_gets_the_authorization() {
     let (bia, bia_secret) = s.ask().await;
 
     let approved = s.approve(&ana, &[]).await;
-    let token = s.state.session_info().await.unwrap().token;
+    let token = s.state.sessions_info().await[0].token.clone();
     assert!(!approved.body.contains(&token));
 
     // O canal coletivo só avisa que houve mudança
@@ -273,6 +275,7 @@ async fn lagging_browser_gets_a_fresh_snapshot() {
     // Muito além da capacidade do canal, sem dar tempo de repassar
     for _ in 0..1000 {
         let _ = s.state.host_tx.send(HostEvent::GamepadState {
+            controller: 2,
             packet: Default::default(),
         });
     }
@@ -292,4 +295,49 @@ async fn lagging_browser_gets_a_fresh_snapshot() {
     })
     .await;
     assert!(found.is_ok(), "o painel ficou mudo após perder eventos");
+}
+
+#[tokio::test]
+async fn room_fills_up_and_the_extra_request_waits() {
+    let s = Server::start().await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(s.ask().await.0);
+    }
+    for (i, id) in ids[..3].iter().enumerate() {
+        let r = s.approve(id, &[]).await;
+        assert_eq!(r.json()["session"]["controller"], i + 2, "{}", r.body);
+    }
+    assert_eq!(s.approve(&ids[3], &[]).await.status, 409);
+    assert_eq!(s.state.requests.read().await.pending().len(), 1, "o pedido segue na fila");
+    assert_eq!(s.send("GET", "/api/me", &[], "").await.json()["status"], "busy");
+
+    let bia = s.state.sessions_info().await[1].id.clone();
+    let stop = format!("/api/host/sessions/{bia}/stop");
+    assert_eq!(s.send("POST", &stop, &[], "").await.status, 200);
+    assert_eq!(s.send("POST", &stop, &[], "").await.status, 404);
+    assert_eq!(s.approve(&ids[3], &[]).await.json()["session"]["controller"], 3);
+}
+
+#[tokio::test]
+async fn host_changes_media_within_limits() {
+    let s = Server::start().await;
+    let set = |body: &'static str| s.send("POST", "/api/host/media", &[], body);
+    let j = set(r#"{"fps":30,"bitrate_kbps":4000,"max_height":720}"#).await.json();
+    assert_eq!((j["fps"].as_u64(), j["bitrate"].as_str()), (Some(30), Some("4000k")));
+    assert_eq!(set(r#"{"paused":true}"#).await.json()["fps"], 30, "o resto não muda");
+    for bad in [
+        r#"{"fps":500}"#,
+        r#"{"bitrate_kbps":1}"#,
+        r#"{"max_height":721}"#,
+        r#"{"bitrate":"6000k -i segredo"}"#,
+    ] {
+        assert!(set(bad).await.status >= 400, "{bad}");
+    }
+    let ts = [("X-Forwarded-For", "100.64.0.20")];
+    for (method, path) in [("POST", "/api/host/media"), ("GET", "/api/host/diagnostics")] {
+        let body = if method == "POST" { r#"{"paused":false}"# } else { "" };
+        assert_eq!(s.send(method, path, &ts, body).await.status, 403, "{path}");
+    }
+    assert!(s.state.media.borrow().paused, "convidado não pode tirar a pausa");
 }

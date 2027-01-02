@@ -18,6 +18,8 @@ const toggleVPadBtn = document.getElementById("toggleVPadBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 const virtualPad = document.getElementById("virtualPad");
 
+const soundBtn = document.getElementById("soundBtn");
+const remoteAudio = document.getElementById("remoteAudio");
 const leaveBtn = document.getElementById("leaveBtn");
 
 const CONNECT_LIMIT_MS = 15000; // negociar WebRTC
@@ -43,6 +45,8 @@ let packetSeq = 0;
 let sessionEnded = false;
 let needsTap = false;
 let stalled = false;
+let paused = false; // pausa de privacidade do anfitrião
+let controllerNumber = 2;
 
 // Estado do controle na tela
 let virtualButtonsMask = 0;
@@ -142,7 +146,7 @@ function tryPlayVideo() {
     .play()
     .then(() => {
       needsTap = false;
-      if (framesDecoded > 0) hideOverlay();
+      if (framesDecoded > 0 && !paused) hideOverlay();
     })
     .catch((err) => {
       // Trocar o vídeo durante uma reconexão interrompe o play() anterior; não é bloqueio
@@ -157,8 +161,7 @@ function tryPlayVideo() {
     });
 }
 
-function applyDeadzone(val, dz = 0.04) {
-  if (!Number.isFinite(val)) return 0;
+function applyDeadzone(val, dz) {
   return Math.abs(val) < dz ? 0 : Math.max(-1, Math.min(1, val));
 }
 
@@ -171,71 +174,83 @@ function showPadState(state, cls, label) {
   gamepadBadge.innerHTML = `<span class="dot"></span> ${label}`;
 }
 
-// Mapeamento W3C Standard Gamepad -> bitmask DeixaJogar
+// Controle físico (com a configuração salva no lobby) somado ao controle na tela
 function readGamepadPacket() {
-  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-  const gp = Array.from(pads).find((p) => p && p.connected);
+  const gp = PadInput.find();
+  const physical = gp ? PadInput.read(gp) : PadInput.NEUTRAL;
   const usingVirtual =
     virtualButtonsMask !== 0 ||
     Object.values(virtualTriggers).some(Boolean) ||
     Object.values(virtualAxes).some(Boolean);
 
-  if (gp) {
-    showPadState("physical", "badge ok", "Controle conectado");
-  } else if (usingVirtual) {
-    showPadState("virtual", "badge ok", "Controle na tela");
-  } else {
-    showPadState("none", "badge", "Aperte um botão no controle");
-  }
-
-  let buttons = virtualButtonsMask;
-  let lt = 0;
-  let rt = 0;
-  let lx = 0;
-  let ly = 0;
-  let rx = 0;
-  let ry = 0;
-
-  if (gp) {
-    const map = [
-      [0, 1 << 0],   // A
-      [1, 1 << 1],   // B
-      [2, 1 << 2],   // X
-      [3, 1 << 3],   // Y
-      [4, 1 << 4],   // LB
-      [5, 1 << 5],   // RB
-      [8, 1 << 6],   // BACK
-      [9, 1 << 7],   // START
-      [10, 1 << 8],  // L3
-      [11, 1 << 9],  // R3
-      [12, 1 << 10], // UP
-      [13, 1 << 11], // DOWN
-      [14, 1 << 12], // LEFT
-      [15, 1 << 13], // RIGHT
-      [16, 1 << 14], // GUIDE
-    ];
-    for (const [idx, bit] of map) {
-      if (gp.buttons[idx] && gp.buttons[idx].pressed) {
-        buttons |= bit;
-      }
-    }
-    lt = Math.round((gp.buttons[6]?.value ?? 0) * 255);
-    rt = Math.round((gp.buttons[7]?.value ?? 0) * 255);
-    lx = Number(applyDeadzone(gp.axes[0] ?? 0).toFixed(3));
-    ly = Number(applyDeadzone(gp.axes[1] ?? 0).toFixed(3));
-    rx = Number(applyDeadzone(gp.axes[2] ?? 0).toFixed(3));
-    ry = Number(applyDeadzone(gp.axes[3] ?? 0).toFixed(3));
-  }
+  if (gp) showPadState("physical", "badge ok", `Controle ${controllerNumber}`);
+  else if (usingVirtual) showPadState("virtual", "badge ok", "Controle na tela");
+  else showPadState("none", "badge", "Aperte um botão no controle");
 
   return {
-    buttons,
-    lt: Math.max(lt, virtualTriggers.lt),
-    rt: Math.max(rt, virtualTriggers.rt),
-    lx: lx || virtualAxes.lx,
-    ly: ly || virtualAxes.ly,
-    rx: rx || virtualAxes.rx,
-    ry: ry || virtualAxes.ry,
+    buttons: physical.buttons | virtualButtonsMask,
+    lt: Math.max(physical.lt, virtualTriggers.lt),
+    rt: Math.max(physical.rt, virtualTriggers.rt),
+    lx: physical.lx || virtualAxes.lx,
+    ly: physical.ly || virtualAxes.ly,
+    rx: physical.rx || virtualAxes.rx,
+    ry: physical.ry || virtualAxes.ry,
   };
+}
+
+// Vibração: o servidor repete o estado a cada 100 ms, então cada efeito é curto
+function playRumble(strong, weak) {
+  const actuator = PadInput.find()?.vibrationActuator;
+  if (actuator?.playEffect) {
+    actuator
+      .playEffect("dual-rumble", {
+        duration: strong || weak ? 250 : 0,
+        strongMagnitude: strong / 255,
+        weakMagnitude: weak / 255,
+      })
+      .catch(() => {});
+  } else if (!virtualPad.classList.contains("hidden") && navigator.vibrate) {
+    navigator.vibrate(strong > 60 || weak > 60 ? 120 : 0);
+  }
+}
+
+// ---- Som do jogo
+let soundOn = localStorage.getItem("deixajogar_sound") !== "off";
+
+function updateSound() {
+  remoteAudio.muted = !soundOn;
+  if (!soundOn || !remoteAudio.srcObject) {
+    soundBtn.textContent = soundOn ? "Som ligado" : "Som desligado";
+    return;
+  }
+  remoteAudio.play().then(
+    () => (soundBtn.textContent = "Som ligado"),
+    (err) => {
+      // O navegador só libera som depois de um toque na página
+      if (err.name === "NotAllowedError") soundBtn.textContent = "Ativar som";
+    }
+  );
+}
+
+soundBtn.addEventListener("click", () => {
+  // "Ativar som" é desbloqueio, não troca de preferência
+  if (!(soundOn && remoteAudio.paused && remoteAudio.srcObject)) soundOn = !soundOn;
+  localStorage.setItem("deixajogar_sound", soundOn ? "on" : "off");
+  updateSound();
+});
+document.addEventListener("pointerup", (e) => {
+  if (soundOn && remoteAudio.srcObject && remoteAudio.paused && e.target !== soundBtn) updateSound();
+});
+
+function setPaused(value) {
+  paused = value;
+  if (paused) {
+    releaseVirtualPad();
+    showOverlay("Pausa rapidinha", "O anfitrião escondeu a tela. O jogo volta sozinho quando ele liberar.");
+  } else if (framesDecoded > 0) {
+    lastFrameAt = performance.now();
+    hideOverlay();
+  }
 }
 
 function sendInput() {
@@ -269,7 +284,7 @@ remoteVideo.addEventListener("loadedmetadata", updateResolution);
 remoteVideo.addEventListener("resize", updateResolution);
 remoteVideo.addEventListener("loadeddata", () => {
   // Primeiro quadro pronto: mostra já, sem esperar a próxima coleta de estatísticas
-  if (!needsTap && !sessionEnded) hideOverlay();
+  if (!needsTap && !sessionEnded && !paused) hideOverlay();
 });
 
 /** Derruba a conexão atual sem disparar os tratadores dela. */
@@ -350,9 +365,9 @@ function checkFrames(decoded) {
   if (decoded > framesDecoded) {
     framesDecoded = decoded;
     lastFrameAt = now;
-    if (!needsTap) hideOverlay();
+    if (!needsTap && !paused) hideOverlay();
     stalled = false;
-  } else if (!stalled && !document.hidden && now - lastFrameAt > FRAME_LIMIT_MS) {
+  } else if (!stalled && !paused && !document.hidden && now - lastFrameAt > FRAME_LIMIT_MS) {
     stalled = true;
     showOverlay(
       framesDecoded > 0 ? "A imagem parou" : "Conectado, mas sem vídeo",
@@ -383,10 +398,17 @@ function startWebRTC() {
 
   pc = new RTCPeerConnection({ iceServers: [] });
   pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" }); // só recebe: não pede microfone
 
   dc = pc.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
   dc.onopen = () => {
     lastSentJson = "";
+  };
+  dc.onmessage = (event) => {
+    try {
+      const { rumble } = JSON.parse(event.data);
+      if (rumble) playRumble(rumble[0], rumble[1]);
+    } catch (_) {}
   };
 
   pc.ontrack = (event) => {
@@ -398,6 +420,10 @@ function startWebRTC() {
         else if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
       }
       tryPlayVideo();
+    } else {
+      // Elemento separado: junto do vídeo, o navegador atrasaria a imagem para sincronizar
+      remoteAudio.srcObject = new MediaStream([event.track]);
+      updateSound();
     }
   };
 
@@ -421,7 +447,7 @@ function startWebRTC() {
       reconnectTries = 0;
       if (framesDecoded === 0) {
         lastFrameAt = performance.now();
-        if (!needsTap) {
+        if (!needsTap && !paused) {
           showOverlay(
             "Conectado! Aguardando primeiro frame...",
             "Recebendo stream H.264 do anfitrião.",
@@ -474,6 +500,10 @@ function startWebRTC() {
         } else {
           pendingCandidates.push(msg.candidate);
         }
+      } else if (msg.type === "seat") {
+        controllerNumber = msg.controller;
+      } else if (msg.type === "paused") {
+        setPaused(msg.paused);
       } else if (msg.type === "encoder_info") {
         encoderText.textContent = `Encoder: ${msg.encoder}`;
       } else if (msg.type === "session_ended") {

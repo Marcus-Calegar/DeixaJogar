@@ -8,6 +8,7 @@ const seconds = Number(process.env.SECONDS_MEASURED || 10);
 const browser = await chromium.launch();
 const host = await Host.start(browser, 17000 + (process.pid % 900), {
   E2E_CLOCK: fps,
+  DEIXAJOGAR_AUDIO: process.env.AUDIO || "tom", // com som, como numa partida
   DEIXAJOGAR_VIDEO_FPS: fps,
 });
 const stats = (list) => {

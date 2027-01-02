@@ -1,3 +1,4 @@
+use crate::audio::AudioSource;
 use crate::security::host_name;
 use std::collections::HashMap;
 use std::fs;
@@ -29,6 +30,9 @@ pub struct AppConfig {
     pub reconnect_secs: u64,
     /// Nomes extras aceitos no cabeçalho `Host` (o da URL do Tailscale entra sozinho).
     pub allowed_hosts: Vec<String>,
+    pub audio: AudioSource,
+    /// Quantos amigos jogam ao mesmo tempo (Controles 2, 3 e 4).
+    pub max_guests: usize,
 }
 
 impl Default for AppConfig {
@@ -45,6 +49,8 @@ impl Default for AppConfig {
             video_max_height: DEFAULT_VIDEO_MAX_HEIGHT,
             reconnect_secs: DEFAULT_RECONNECT_SECS,
             allowed_hosts: Vec::new(),
+            audio: AudioSource::System,
+            max_guests: crate::gamepad::MAX_PADS,
         }
     }
 }
@@ -159,6 +165,18 @@ impl AppConfig {
             .filter(|s| (1..=600).contains(s))
         {
             cfg.reconnect_secs = secs;
+        }
+        match vars.get("DEIXAJOGAR_AUDIO").map(|s| s.trim().to_lowercase()).as_deref() {
+            Some("off" | "0" | "nao" | "não") => cfg.audio = AudioSource::Off,
+            Some("tom") => cfg.audio = AudioSource::Tone,
+            _ => {}
+        }
+        if let Some(n) = vars
+            .get("DEIXAJOGAR_MAX_GUESTS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| (1..=crate::gamepad::MAX_PADS).contains(n))
+        {
+            cfg.max_guests = n;
         }
         if let Some(hosts) = vars.get("DEIXAJOGAR_ALLOWED_HOSTS") {
             cfg.allowed_hosts = hosts
@@ -290,5 +308,18 @@ INVALID_LINE_WITHOUT_EQUALS
             ["jogos.exemplo.com", "outro.exemplo.com", "pc.exemplo.com"]
         );
         assert_eq!(AppConfig::default().video_max_height, 1080);
+    }
+
+    #[test]
+    fn reads_audio_and_room_size() {
+        let cfg = |k: &str, v: &str| {
+            AppConfig::from_map(&HashMap::from([(k.to_string(), v.to_string())]))
+        };
+        assert_eq!(cfg("X", "").audio, AudioSource::System);
+        assert_eq!(cfg("DEIXAJOGAR_AUDIO", "off").audio, AudioSource::Off);
+        assert_eq!(cfg("DEIXAJOGAR_AUDIO", "tom").audio, AudioSource::Tone);
+        assert_eq!(cfg("X", "").max_guests, 3);
+        assert_eq!(cfg("DEIXAJOGAR_MAX_GUESTS", "1").max_guests, 1);
+        assert_eq!(cfg("DEIXAJOGAR_MAX_GUESTS", "9").max_guests, 3, "XInput só vai até 4");
     }
 }

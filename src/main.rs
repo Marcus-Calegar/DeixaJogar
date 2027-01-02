@@ -1,6 +1,8 @@
 mod api;
+mod audio;
 mod capture;
 mod config;
+mod diagnostics;
 mod gamepad;
 mod games;
 mod requests;
@@ -20,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    enter_project_dir();
     load_dotenv_file(Path::new(".env"));
 
     let filter = EnvFilter::try_from_default_env()
@@ -72,10 +75,29 @@ async fn main() {
     tokio::select! {
         result = async { server.await } => result.expect("Erro no servidor HTTP"),
         _ = shutdown_signal() => {
-            state.stop_active_session("O anfitrião fechou o DeixaJogar.").await;
+            state.stop_all_sessions("O anfitrião fechou o DeixaJogar.").await;
             // Tempo para o aviso chegar ao convidado
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
+    }
+}
+
+/// O site e o `.env` ficam ao lado do projeto. Aberto por atalho ou duplo clique, o programa começa
+/// em outra pasta: procura a certa subindo a partir do executável.
+fn enter_project_dir() {
+    if Path::new("web/index.html").is_file() {
+        return;
+    }
+    let found = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .find(|dir| dir.join("web/index.html").is_file())
+            .map(Path::to_path_buf)
+    });
+    if let Some(dir) = found {
+        let _ = std::env::set_current_dir(dir);
+    } else {
+        eprintln!("Não achei a pasta web/. Deixe o executável dentro da pasta do projeto.");
     }
 }
 

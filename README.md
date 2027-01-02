@@ -8,7 +8,7 @@
 ## Como funciona
 
 1. Seu amigo acessa o endereço HTTPS do seu PC pelo **Tailscale** direto no navegador (PC ou celular).
-2. O lobby identifica automaticamente quem está entrando (via cabeçalhos do `tailscale serve`, ou pede um apelido) e exibe a opção **Tela Atual (Co-op / Controle 2)** além dos jogos detectados na sua **Steam** (e jogos extras via `games.json`).
+2. O lobby identifica automaticamente quem está entrando (via cabeçalhos do `tailscale serve`, ou pede um apelido) e exibe a opção **Tela atual** além dos jogos detectados na sua **Steam** (e jogos extras via `games.json`).
 3. Ele clica em **Quero Jogar** e aguarda.
 4. No seu PC, o **Painel do Anfitrião** (`http://127.0.0.1:7878/host.html`, acessível **apenas localmente**) toca um alerta para você **Aceitar** ou **Recusar**.
 5. Ao aceitar, abre uma tela de vídeo estilo YouTube (`/play.html`) no navegador do amigo via **WebRTC** (captura FFmpeg `ddagrab` + `h264_nvenc` com fallback automático para `libx264`).
@@ -62,6 +62,8 @@ Principais variáveis:
 | `DEIXAJOGAR_VIDEO_FPS` | `60` | FPS da captura FFmpeg (`15` a `120`) |
 | `DEIXAJOGAR_VIDEO_BITRATE` | `6000k` | Bitrate alvo do encoder |
 | `DEIXAJOGAR_VIDEO_MAX_HEIGHT` | `1080` | Altura máxima do vídeo (`0` = resolução nativa) |
+| `DEIXAJOGAR_AUDIO` | `on` | Som do jogo: `on`, `off` ou `tom` (apito de teste) |
+| `DEIXAJOGAR_MAX_GUESTS` | `3` | Amigos ao mesmo tempo, de 1 a 3 |
 | `DEIXAJOGAR_RECONNECT_SECS` | `30` | Prazo para o convidado voltar após uma queda |
 | `RUST_LOG` | `info,webrtc=warn,...` | Filtro de logs do `tracing` |
 
@@ -125,6 +127,25 @@ Os testes ponta a ponta usam o servidor real, Chromium e vídeo sintético. Roda
 ```bash
 cargo build && cd tests/e2e && npm install && npx playwright install chromium && npm test
 ```
+
+---
+
+## Durante a partida
+
+- **Até 3 amigos:** cada um entra como Controle 2, 3 ou 4. A captura é uma só, mas o upload multiplica: a 6 Mbps, três amigos pedem cerca de 18 Mbps.
+- **Esconder a tela:** antes de dar Alt+Tab, use o botão do painel. A captura para de verdade, o som cala e os controles ficam soltos até você liberar.
+- **Som:** vai tudo o que o Windows toca, inclusive chamadas do Discord. Se o amigo se ouvir com eco, desligue o som no painel ou use fone e mande a chamada para outra saída.
+- **Qualidade:** troque no painel, sem derrubar ninguém.
+- **Controles genéricos:** no lobby, **Configurar controle** ensina o navegador botão por botão. Serve também para trocar botões de lugar.
+- **Vibração:** chega ao controle do amigo quando o navegador permite (Chrome e Edge).
+
+Se o amigo entra mas o vídeo não chega, libere o vídeo no firewall (regra só para este programa, rede local e Tailscale):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\liberar-firewall.ps1
+```
+
+Para desfazer, rode com `-Remover`.
 
 ---
 

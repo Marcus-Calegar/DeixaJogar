@@ -219,22 +219,10 @@ function lightScene(scene, renderer) {
   scene.add(sun);
 }
 
-/** Lê o primeiro controle físico no formato dos pacotes do jogo (mesmo mapa de player.js). */
+/** Estado do controle físico do convidado, já com a configuração dele aplicada. */
 function readPad() {
-  const gp = [...(navigator.getGamepads?.() ?? [])].find((p) => p?.connected);
-  if (!gp) return null;
-  const bits = [0, 1, 2, 3, 4, 5, null, null, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-  const packet = { ...NEUTRAL };
-  bits.forEach((bit, i) => {
-    if (bit !== null && gp.buttons[i]?.pressed) packet.buttons |= 1 << bit;
-  });
-  packet.lt = (gp.buttons[6]?.value ?? 0) * 255;
-  packet.rt = (gp.buttons[7]?.value ?? 0) * 255;
-  ["lx", "ly", "rx", "ry"].forEach((k, i) => {
-    const v = gp.axes[i] ?? 0;
-    packet[k] = Math.abs(v) < 0.06 ? 0 : v;
-  });
-  return packet;
+  const gp = window.PadInput?.find();
+  return gp ? window.PadInput.read(gp) : null;
 }
 
 // ---------------------------------------------------------------- TV com minijogo
@@ -395,10 +383,9 @@ const easeInOut = (x) => (x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2);
 const VIEW_HEIGHT = 2 * 14.5 * Math.tan((18 * Math.PI) / 180);
 
 /**
- * Cena de fundo do lobby. `setMode("idle" | "waiting" | "launch")` acompanha o pedido;
- * `onPad(conectado)` avisa quando um controle físico aparece.
+ * Cena de fundo do lobby. `setMode("idle" | "waiting" | "launch")` acompanha o pedido.
  */
-export function startLobby(canvas, { onPad } = {}) {
+export function startLobby(canvas) {
   const renderer = createRenderer(canvas, true);
   const scene = new T.Scene();
   scene.fog = new T.Fog(COLORS.blue, 15, 30);
@@ -434,7 +421,7 @@ export function startLobby(canvas, { onPad } = {}) {
   const eased = new T.Vector2();
   const world = new T.Vector3(99, 99, 0);
   let spin = 0, spinSpeed = 0, dragging = null, mode = "idle", modeAt = 0;
-  let introAt = null, padConnected = false, compact = false, focus = 0, scroll = 0;
+  let introAt = null, compact = false, focus = 0, scroll = 0;
   const home = new T.Vector3();
   let baseScale = 1;
   let dpr = Math.min(devicePixelRatio || 1, 1.75);
@@ -498,10 +485,6 @@ export function startLobby(canvas, { onPad } = {}) {
     rig.visible = scroll < 1.25;
 
     const packet = readPad();
-    if (!!packet !== padConnected) {
-      padConnected = !!packet;
-      onPad?.(padConnected);
-    }
     // Sem controle, ele brinca sozinho
     const beat = Math.floor(t * 2.2) % 9;
     pad.apply(

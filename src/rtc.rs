@@ -1,5 +1,5 @@
-use crate::capture::{CaptureSettings, VideoPipeline};
-use crate::gamepad::{GamepadMessage, SequenceGate};
+use crate::capture::VideoPipeline;
+use crate::gamepad::{GamepadMessage, Rumble, SequenceGate};
 use crate::state::{AppState, ConnectionEnd, HostEvent};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{debug, info, warn};
 use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::{APIBuilder, API};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -118,6 +118,17 @@ pub fn build_webrtc_api() -> Result<API, String> {
     }
 
     media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                capability: opus_capability(),
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )
+        .map_err(|e| format!("Falha ao registrar Opus: {e}"))?;
+
+    media_engine
         .register_header_extension(
             RTCRtpHeaderExtensionCapability {
                 uri: PLAYOUT_DELAY_URI.to_owned(),
@@ -140,6 +151,26 @@ pub fn build_webrtc_api() -> Result<API, String> {
         .with_interceptor_registry(registry)
         .with_setting_engine(setting_engine)
         .build())
+}
+
+fn opus_capability() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: 48000,
+        channels: 2,
+        sdp_fmtp_line: "minptime=10;stereo=1;sprop-stereo=1".to_owned(),
+        rtcp_feedback: vec![],
+    }
+}
+
+/// O som vai em outro `stream` de propósito: no mesmo, o navegador atrasaria o vídeo para
+/// sincronizar os dois.
+pub fn create_audio_track() -> Arc<TrackLocalStaticRTP> {
+    Arc::new(TrackLocalStaticRTP::new(
+        opus_capability(),
+        "audio".to_owned(),
+        "deixajogar-som".to_owned(),
+    ))
 }
 
 pub fn create_video_track() -> Arc<TrackLocalStaticRTP> {
@@ -174,6 +205,8 @@ enum ServerSignal {
     EncoderInfo { encoder: String },
     SessionEnded { reason: String },
     Replaced,
+    Seat { controller: usize },
+    Paused { paused: bool },
     Error { message: String },
 }
 
@@ -214,7 +247,7 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     };
 
     // Vira a conexão corrente da sessão (permite Kill Switch imediato e troca de conexão)
-    let Some((conn_id, mut end_rx)) = state.attach_connection(&session_token, &pc).await else {
+    let Some((conn_id, slot, mut end_rx)) = state.attach_connection(&session_token, &pc).await else {
         let _ = out_tx.send(ServerSignal::SessionEnded {
             reason: "Sessão inválida ou encerrada.".to_string(),
         });
@@ -250,17 +283,32 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
         while let Ok((_, _)) = rtp_sender.read(&mut rtcp_buf).await {}
     });
 
+    let audio_track = create_audio_track();
+    match pc
+        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+    {
+        Ok(sender) => {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 1500];
+                while sender.read(&mut buf).await.is_ok() {}
+            });
+            state.audio.add_track(Arc::clone(&audio_track)).await;
+        }
+        // Sem som ainda dá para jogar
+        Err(e) => warn!("Convidado sem som: {e}"),
+    }
+
+    let _ = out_tx.send(ServerSignal::Seat { controller: slot + 2 });
+    let mut media_rx = state.media.subscribe();
+    let mut told_paused = media_rx.borrow_and_update().paused;
+    let _ = out_tx.send(ServerSignal::Paused { paused: told_paused });
+
     // Inicia ou reutiliza pipeline FFmpeg e conecta o track
     let encoder_name = {
         let mut cap_guard = state.capture.lock().await;
         if cap_guard.is_none() {
-            match VideoPipeline::start(CaptureSettings {
-                program: "ffmpeg".to_string(),
-                fps: state.config.video_fps,
-                bitrate: state.config.video_bitrate.clone(),
-                max_height: state.config.video_max_height,
-            })
-            .await
+            match VideoPipeline::start(state.capture_settings()).await
             {
                 Ok(p) => {
                     *cap_guard = Some(p);
@@ -312,6 +360,12 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             }
             info!("DataChannel 'gamepad' conectado!");
 
+            tokio::spawn(forward_rumble(
+                Arc::clone(&dc),
+                state_inner.gamepad.subscribe_rumble(),
+                slot,
+            ));
+
             let gate = Arc::new(std::sync::Mutex::new(SequenceGate::default()));
             let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
@@ -320,19 +374,22 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
                 let gate = Arc::clone(&gate);
                 Box::pin(async move {
                     // Conexão substituída ou encerrada perde o controle na hora
-                    if !state_msg.is_current_connection(conn_id) {
+                    if !state_msg.is_current_connection(conn_id) || state_msg.media.borrow().paused {
                         return;
                     }
                     if let Ok(GamepadMessage { seq, packet }) = serde_json::from_slice(&msg.data) {
                         if !gate.lock().unwrap().accept(seq) {
                             return;
                         }
-                        state_msg.gamepad.update(packet.clone());
+                        state_msg.gamepad.update(slot, packet.clone());
                         // Telemetria throttled (~30 Hz) para o dashboard do host
                         let mut last = last_emit.lock().await;
                         if last.elapsed() >= Duration::from_millis(33) {
                             *last = Instant::now();
-                            let _ = state_msg.host_tx.send(HostEvent::GamepadState { packet });
+                            let _ = state_msg.host_tx.send(HostEvent::GamepadState {
+                                controller: slot + 2,
+                                packet,
+                            });
                         }
                     }
                 })
@@ -377,6 +434,13 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
             }
             _ = done_rx.recv() => {
                 break;
+            }
+            Ok(()) = media_rx.changed() => {
+                let paused = media_rx.borrow_and_update().paused;
+                if paused != told_paused {
+                    told_paused = paused;
+                    let _ = out_tx.send(ServerSignal::Paused { paused });
+                }
             }
             maybe_msg = ws_receiver.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
@@ -488,6 +552,7 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
     }
 
     // Limpeza ao encerrar WebSocket / sessão
+    state.audio.remove_track(&audio_track).await;
     {
         let mut cap_guard = state.capture.lock().await;
         if let Some(pipeline) = cap_guard.as_ref() {
@@ -512,6 +577,31 @@ pub async fn handle_signal_ws(socket: WebSocket, state: Arc<AppState>, session_t
         .is_err()
     {
         writer_task.abort();
+    }
+}
+
+/// Leva a vibração do jogo ao navegador do jogador certo. O canal pode perder pacotes, então o
+/// estado é repetido enquanto vibra e algumas vezes depois de parar.
+async fn forward_rumble(dc: Arc<RTCDataChannel>, mut rx: broadcast::Receiver<Rumble>, slot: usize) {
+    let mut state = (0u8, 0u8);
+    let mut repeats = 0u8;
+    loop {
+        let wait = tokio::time::sleep(Duration::from_millis(100));
+        tokio::select! {
+            event = rx.recv() => match event {
+                Ok(r) if r.slot == slot => {
+                    state = (r.strong, r.weak);
+                    repeats = 3;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            },
+            _ = wait, if state != (0, 0) || repeats > 0 => repeats = repeats.saturating_sub(1),
+        }
+        let msg = format!(r#"{{"rumble":[{},{}]}}"#, state.0, state.1);
+        if dc.send_text(msg).await.is_err() {
+            return;
+        }
     }
 }
 

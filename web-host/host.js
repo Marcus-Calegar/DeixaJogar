@@ -1,6 +1,25 @@
 const hostConnBadge = document.getElementById("hostConnBadge");
 const vigemStatusBadge = document.getElementById("vigemStatusBadge");
-const vigemAlert = document.getElementById("vigemAlert");
+const mediaCard = document.getElementById("mediaCard");
+const mediaNote = document.getElementById("mediaNote");
+const pauseBtn = document.getElementById("pauseBtn");
+const audioBtn = document.getElementById("audioBtn");
+const qualitySelect = document.getElementById("qualitySelect");
+const checksList = document.getElementById("checksList");
+const recheckBtn = document.getElementById("recheckBtn");
+const monitorTitle = document.getElementById("monitorTitle");
+const monitorName = document.getElementById("monitorName");
+
+// [rótulo, altura, fps, kbps]
+const QUALITY = {
+  leve: ["Leve: 720p, 30 fps", 720, 30, 3000],
+  fluida: ["Fluida: 720p, 60 fps", 720, 60, 5000],
+  nitida: ["Nítida: 1080p, 60 fps", 1080, 60, 8000],
+  maxima: ["Máxima: 1080p, 60 fps, rede boa", 1080, 60, 16000],
+};
+let media = null;
+let sessions = [];
+let watching = 2; // controle mostrado no monitor
 const activeSessionBox = document.getElementById("activeSessionBox");
 const killBtn = document.getElementById("killBtn");
 const pendingCount = document.getElementById("pendingCount");
@@ -38,54 +57,121 @@ function playAlertTone() {
 }
 
 function renderVigem(ready) {
-  if (ready) {
-    vigemStatusBadge.className = "badge ok";
-    vigemStatusBadge.innerHTML = `<span class="dot"></span> ViGEmBus OK`;
-    vigemAlert.className = "alert ok";
-    vigemAlert.innerHTML =
-      "<strong>Driver instalado e pronto!</strong> Quando um amigo conectar, um controle Xbox 360 virtual (Controle 2) será plugado automaticamente no Windows.";
-  } else {
-    vigemStatusBadge.className = "badge err";
-    vigemStatusBadge.innerHTML = `<span class="dot"></span> ViGEmBus Ausente`;
-    vigemAlert.className = "alert warn";
-    vigemAlert.innerHTML = `
-      <strong>Driver ainda não instalado.</strong> Vídeo, lobby e telemetria já funcionam, mas para o Windows reconhecer como controle Xbox 360 real instale o ViGEmBus:
-      <div class="code-row">
-        <code id="vigemCmdCode">winget install Nefarius.ViGEmBus</code>
-        <button class="btn btn-secondary btn-sm" id="copyVigemBtn">Copiar</button>
-      </div>
-      <div style="margin-top:8px;">
-        Ou baixe em <a href="https://github.com/nefarius/ViGEmBus/releases" target="_blank" rel="noreferrer">github.com/nefarius/ViGEmBus/releases</a> e reinicie o DeixaJogar.
-      </div>
-    `;
-    const copyBtn = document.getElementById("copyVigemBtn");
-    copyBtn?.addEventListener("click", () => copyText("winget install Nefarius.ViGEmBus", copyBtn));
-  }
+  vigemStatusBadge.className = "badge " + (ready ? "ok" : "err");
+  vigemStatusBadge.innerHTML = `<span class="dot"></span> ${ready ? "Controle virtual pronto" : "Sem controle virtual"}`;
 }
 
-function renderState(pending, activeSession, vigemReady) {
-  renderVigem(vigemReady);
-  pendingCount.textContent = String(pending.length);
+async function post(path, body = {}) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) alert(data.error || "Não deu certo. Tente de novo.");
+  return data;
+}
 
-  if (activeSession) {
-    killBtn.disabled = false;
-    activeSessionBox.innerHTML = `
-      <div class="request-item">
-        <div class="meta">
+function renderMonitorTitle() {
+  const who = sessions.find((s) => s.controller === watching);
+  monitorTitle.textContent = `Controle ${watching} ao vivo`;
+  monitorName.textContent = who ? `O que ${who.guest_name} está apertando` : "O que seu amigo está apertando";
+}
+
+function renderSessions() {
+  killBtn.disabled = sessions.length === 0;
+  if (!sessions.some((s) => s.controller === watching)) watching = sessions[0]?.controller ?? 2;
+  activeSessionBox.innerHTML = sessions.length ? "" : `<p class="muted">Ninguém jogando ainda.</p>`;
+  for (const s of sessions) {
+    const item = document.createElement("div");
+    item.className = "request-item seat" + (sessions.length > 1 && s.controller === watching ? " watching" : "");
+    item.innerHTML = `
+      <div class="meta">
+        <div>
+          <span class="seat-number" title="Controle ${s.controller}">${s.controller}</span>
           <div>
-            <strong>${escapeHtml(activeSession.guest_name)}</strong>
-            <div class="muted">${escapeHtml(activeSession.game_name)}</div>
+            <strong>${escapeHtml(s.guest_name)}</strong>
+            <div class="muted">${escapeHtml(s.game_name)} · ${s.connected ? "jogando" : "esperando conectar"}</div>
           </div>
-          <span class="badge ${activeSession.connected ? "ok" : "busy"}">
-            <span class="dot"></span> ${activeSession.connected ? "Jogando" : "Esperando conectar"}
-          </span>
         </div>
-      </div>
-    `;
-  } else {
-    killBtn.disabled = true;
-    activeSessionBox.innerHTML = `<p class="muted">Nenhuma sessão ativa no momento.</p>`;
+        <button class="btn btn-danger btn-sm">Tirar</button>
+      </div>`;
+    item.addEventListener("click", () => {
+      watching = s.controller;
+      renderGamepadViz(NEUTRAL_PACKET);
+      renderSessions();
+    });
+    item.querySelector("button").addEventListener("click", (e) => {
+      e.stopPropagation();
+      post(`/api/host/sessions/${encodeURIComponent(s.id)}/stop`);
+    });
+    activeSessionBox.appendChild(item);
   }
+  renderMonitorTitle();
+}
+
+function renderMedia() {
+  mediaCard.classList.toggle("paused", media.paused);
+  pauseBtn.textContent = media.paused ? "Mostrar a tela" : "Esconder a tela";
+  pauseBtn.classList.toggle("btn-success", media.paused);
+  mediaNote.textContent = media.paused
+    ? "Seus amigos não veem, não ouvem e não controlam nada"
+    : "Use antes de dar Alt+Tab";
+  audioBtn.textContent = media.audio ? "Som: ligado" : "Som: desligado";
+  const key = Object.keys(QUALITY).find((k) => {
+    const [, height, fps, kbps] = QUALITY[k];
+    return media.max_height === height && media.fps === fps && media.bitrate === `${kbps}k`;
+  });
+  const custom = `Do .env: ${media.max_height ? `${media.max_height}p` : "nativa"}, ${media.fps} fps, ${media.bitrate}`;
+  qualitySelect.innerHTML =
+    (key ? "" : `<option value="">${escapeHtml(custom)}</option>`) +
+    Object.entries(QUALITY).map(([k, [label]]) => `<option value="${k}">${label}</option>`).join("");
+  qualitySelect.value = key || "";
+}
+
+pauseBtn.addEventListener("click", () => post("/api/host/media", { paused: !media.paused }));
+audioBtn.addEventListener("click", () => post("/api/host/media", { audio: !media.audio }));
+qualitySelect.addEventListener("change", () => {
+  const preset = QUALITY[qualitySelect.value];
+  if (!preset) return;
+  const [, max_height, fps, bitrate_kbps] = preset;
+  post("/api/host/media", { max_height, fps, bitrate_kbps });
+});
+
+async function runChecks() {
+  recheckBtn.disabled = true;
+  try {
+    const checks = await (await fetch("/api/host/diagnostics")).json();
+    checksList.innerHTML = "";
+    for (const c of checks) {
+      const el = document.createElement("div");
+      el.className = `check ${c.level}`;
+      el.innerHTML = `<div><strong>${escapeHtml(c.name)}</strong><div class="muted">${escapeHtml(c.detail)}</div></div>`;
+      if (c.fix) {
+        const row = document.createElement("div");
+        row.className = "code-row";
+        row.innerHTML = `<code>${escapeHtml(c.fix)}</code><button class="btn btn-secondary btn-sm">Copiar</button>`;
+        const btn = row.querySelector("button");
+        btn.addEventListener("click", () => copyText(c.fix, btn));
+        el.appendChild(row);
+      }
+      checksList.appendChild(el);
+    }
+  } catch (_) {
+    checksList.innerHTML = `<p class="muted">Não consegui verificar agora.</p>`;
+  }
+  recheckBtn.disabled = false;
+}
+recheckBtn.addEventListener("click", runChecks);
+
+function renderState(msg) {
+  renderVigem(msg.vigem_ready);
+  sessions = msg.sessions;
+  media = msg.media;
+  renderSessions();
+  renderMedia();
+  const pending = msg.pending_requests;
+  pendingCount.textContent = String(pending.length);
 
   if (pending.length === 0) {
     requestsList.innerHTML = `<p class="muted">Nenhum amigo pediu para jogar ainda.</p>`;
@@ -110,7 +196,7 @@ function renderState(pending, activeSession, vigemReady) {
         ${
           isScreen
             ? ""
-            : `<label class="checkbox-label"><input type="checkbox" checked data-launch /> Abrir jogo automaticamente</label>`
+            : `<label class="checkbox-label"><input type="checkbox" ${sessions.length ? "" : "checked"} data-launch /> Abrir jogo automaticamente</label>`
         }
       </div>
     `;
@@ -124,6 +210,7 @@ function renderState(pending, activeSession, vigemReady) {
         body: JSON.stringify({ launch_game: launchGame }),
       });
       const data = await res.json();
+      if (!res.ok) alert(data.error);
       if (data.launch_error) {
         alert("Aviso ao abrir jogo: " + data.launch_error);
       }
@@ -181,10 +268,10 @@ function connectHostWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state_changed") {
-        renderState(msg.pending_requests, msg.active_session, msg.vigem_ready);
+        renderState(msg);
       } else if (msg.type === "request_added") {
         playAlertTone();
-      } else if (msg.type === "gamepad_state") {
+      } else if (msg.type === "gamepad_state" && msg.controller === watching) {
         renderGamepadViz(msg.packet);
         // O servidor solta o controle quando os pacotes param; o painel acompanha
         clearTimeout(vizTimer);
@@ -218,10 +305,11 @@ async function init() {
       const data = await res.json();
       tsCmdCode.textContent = data.tailscale_command;
       tsUrlCode.textContent = data.tailscale_url;
-      renderState(data.pending_requests, data.active_session, data.vigem_ready);
+      renderState(data);
     }
   } catch (_) {}
   connectHostWs();
+  runChecks();
 }
 
 init();

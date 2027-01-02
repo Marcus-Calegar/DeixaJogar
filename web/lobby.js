@@ -94,12 +94,16 @@ async function checkPendingRequest() {
   }
 }
 
-function setHostStatus(status, activeGame) {
-  hostStatusBadge.className = "badge " + (status === "busy" ? "busy" : "ok");
-  hostStatusBadge.innerHTML =
-    status === "busy"
-      ? `<span class="dot"></span> Em sessão${activeGame ? ` (${escapeHtml(activeGame)})` : ""}`
-      : `<span class="dot"></span> Disponível`;
+function setHostStatus(msg) {
+  const game = msg.active_game ? ` em ${msg.active_game}` : "";
+  const people = msg.players === 1 ? "1 pessoa" : `${msg.players} pessoas`;
+  const label = {
+    available: "Disponível",
+    playing: `${people} jogando, tem vaga`,
+    busy: `Sala cheia${game}`,
+  }[msg.status];
+  hostStatusBadge.className = "badge " + (msg.status === "busy" ? "busy" : "ok");
+  hostStatusBadge.innerHTML = `<span class="dot"></span> ${escapeHtml(label || "Disponível")}`;
 }
 
 function setVigemStatus(ready) {
@@ -222,7 +226,7 @@ function connectLobbyWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "status_changed") {
-        setHostStatus(msg.status, msg.active_game);
+        setHostStatus(msg);
         setVigemStatus(msg.vigem_ready);
       } else if (msg.type === "request_updated" && msg.request_id === pendingRequest?.id) {
         checkPendingRequest();
@@ -241,7 +245,6 @@ async function init() {
   try {
     const meRes = await fetch("/api/me");
     const me = await meRes.json();
-    setHostStatus(me.status, me.active_game);
     setVigemStatus(me.vigem_ready);
     if (me.is_host) {
       hostLink.style.display = "inline-flex";

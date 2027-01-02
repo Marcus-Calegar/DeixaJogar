@@ -17,6 +17,16 @@ jobs:
       - run: rustup component add clippy
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Sintaxe dos scripts do PowerShell
+        shell: powershell
+        run: |
+          $erros = @()
+          foreach ($f in Get-ChildItem scripts\*.ps1) {
+            $e = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
+            $erros += $e
+          }
+          if ($erros) { $erros | Out-String | Write-Host; exit 1 }
 
   e2e:
     name: Navegador (ponta a ponta)

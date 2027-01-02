@@ -11,6 +11,7 @@
 <body class="player-body">
   <main class="player-stage" id="playerStage">
     <video id="remoteVideo" autoplay playsinline muted></video>
+    <audio id="remoteAudio" autoplay></audio>
     <div id="overlayMsg" class="player-overlay-msg">
       <div>
         <div class="loader3d" id="overlaySpinner" aria-hidden="true">
@@ -81,12 +82,14 @@
       <span id="encoderText" class="muted"></span>
     </div>
     <div class="player-controls">
+      <button id="soundBtn" class="btn btn-secondary btn-sm">Som ligado</button>
       <button id="toggleVPadBtn" class="btn btn-secondary btn-sm">Controle na Tela</button>
       <button id="fullscreenBtn" class="btn btn-secondary btn-sm">Tela Cheia</button>
       <a id="leaveBtn" href="/" class="btn btn-danger btn-sm">Sair</a>
     </div>
   </footer>
 
+  <script src="/gamepad.js"></script>
   <script src="/player.js"></script>
 </body>
 </html>

@@ -24,9 +24,22 @@
         <section class="card">
           <div class="section-header">
             <h2>Jogando agora</h2>
-            <button id="killBtn" class="btn btn-danger" disabled>Encerrar sessão</button>
+            <button id="killBtn" class="btn btn-danger" disabled>Encerrar tudo</button>
           </div>
-          <div id="activeSessionBox" class="muted">Nenhuma sessão ativa no momento.</div>
+          <div id="activeSessionBox" class="stack"></div>
+        </section>
+
+        <!-- Pausa, som e qualidade -->
+        <section id="mediaCard" class="card">
+          <div class="section-header">
+            <h2>Transmissão</h2>
+            <span id="mediaNote" class="muted"></span>
+          </div>
+          <div class="media-row">
+            <button id="pauseBtn" class="btn">Esconder a tela</button>
+            <button id="audioBtn" class="btn btn-secondary">Som: ligado</button>
+            <select id="qualitySelect" aria-label="Qualidade do vídeo"></select>
+          </div>
         </section>
 
         <!-- Solicitações Pendentes -->
@@ -43,8 +56,8 @@
         <!-- Visualizador do Controle 2 -->
         <section class="card">
           <div class="section-header">
-            <h2>Controle 2 ao vivo</h2>
-            <span class="muted">O que seu amigo está apertando</span>
+            <h2 id="monitorTitle">Controle 2 ao vivo</h2>
+            <span id="monitorName" class="muted">O que seu amigo está apertando</span>
           </div>
           <canvas id="padMonitor" class="pad-monitor" aria-hidden="true"></canvas>
           <div class="pad-viz">
@@ -90,10 +103,13 @@
       </div>
 
       <div class="stack">
-        <!-- Status ViGEmBus -->
+        <!-- Checagem das dependências -->
         <section class="card">
-          <h2>Controle virtual</h2>
-          <div id="vigemAlert" class="alert">Verificando...</div>
+          <div class="section-header">
+            <h2>Está tudo pronto?</h2>
+            <button id="recheckBtn" class="btn btn-secondary btn-sm">Verificar de novo</button>
+          </div>
+          <div id="checksList" class="stack"><p class="muted">Verificando...</p></div>
         </section>
 
         <!-- Tailscale Serve -->

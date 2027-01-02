@@ -30,7 +30,7 @@ struct CustomGameEntry {
 pub fn discover_games(custom_games_path: &Path, extra_steam_paths: &[String]) -> Vec<GameEntry> {
     let mut games = vec![GameEntry {
         id: CURRENT_SCREEN_ID.to_string(),
-        name: "Tela Atual (Co-op / Controle 2)".to_string(),
+        name: "Tela atual".to_string(),
         source: "screen".to_string(),
         launch_uri: None,
     }];

@@ -46,6 +46,7 @@ export class Host {
         E2E_FAIL_FLAG: h.failFlag,
         DEIXAJOGAR_PORT: String(port),
         DEIXAJOGAR_VIDEO_FPS: "30",
+        DEIXAJOGAR_AUDIO: "off",
         NO_COLOR: "1",
         ...env,
       },
@@ -78,7 +79,8 @@ export class Host {
     return res.json();
   }
   async state() {
-    return (await fetch(`${this.url}/api/host/state`)).json();
+    const state = await (await fetch(`${this.url}/api/host/state`)).json();
+    return { ...state, active_session: state.sessions[0] ?? null };
   }
   /** Fluxo real do convidado pelo lobby, com aprovação do anfitrião. */
   async guest(context, name = "Ana") {
@@ -97,9 +99,9 @@ export class Host {
     const req = (await this.state()).pending_requests.find((r) => r.guest_name === name);
     return this.post(`/api/host/requests/${req.id}/approve`, { launch_game: false });
   }
-  async play(context) {
-    const page = await this.guest(context);
-    await this.approve();
+  async play(context, name = "Ana") {
+    const page = await this.guest(context, name);
+    await this.approve(name);
     await page.waitForURL("**/play.html");
     this.videoMs = await until("vídeo", () => watching(page));
     return page;

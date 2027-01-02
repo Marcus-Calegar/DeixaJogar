@@ -1,6 +1,6 @@
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
@@ -23,10 +23,38 @@ const NO_DELAY: [HeaderExtension; 1] = [HeaderExtension::PlayoutDelay(PlayoutDel
 pub struct VideoPipeline {
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     monitor_task: Mutex<Option<JoinHandle<()>>>,
     forward_task: Mutex<Option<JoinHandle<()>>>,
     tracks: Arc<RwLock<Vec<Arc<TrackLocalStaticRTP>>>>,
-    encoder_name: String,
+    encoder_name: StdMutex<&'static str>,
+}
+
+struct Shared {
+    port: u16,
+    settings: StdMutex<CaptureSettings>,
+    /// Só uma troca de processo por vez: reinício automático ou mudança de configuração.
+    swap: Mutex<()>,
+    /// Fechado, nenhum pacote passa. Impede que quadros antigos escapem durante uma pausa.
+    gate_closed: AtomicBool,
+    nvenc_works: AtomicBool,
+}
+
+impl Shared {
+    async fn spawn(&self) -> Result<(Child, &'static str), String> {
+        let cfg = self.settings.lock().unwrap().clone();
+        let mut nvenc_err = String::new();
+        if !cfg.blank && self.nvenc_works.load(Ordering::SeqCst) {
+            match spawn_and_probe_ffmpeg(self.port, true, &cfg).await {
+                Ok(c) => return Ok((c, "h264_nvenc")),
+                Err(e) => nvenc_err = format!("NVENC: {e}; "),
+            }
+        }
+        spawn_and_probe_ffmpeg(self.port, false, &cfg)
+            .await
+            .map(|c| (c, "libx264"))
+            .map_err(|e| format!("Falha ao iniciar FFmpeg ({nvenc_err}libx264: {e})"))
+    }
 }
 
 /// Mantém numeração e relógio RTP contínuos entre execuções do FFmpeg.
@@ -78,6 +106,8 @@ pub struct CaptureSettings {
     pub bitrate: String,
     /// `0` = resolução nativa.
     pub max_height: u32,
+    /// Pausa de privacidade: a tela nem chega a ser capturada, só uma cor lisa.
+    pub blank: bool,
 }
 
 /// Limita quanto um quadro grande pode estourar o bitrate: 100 ms de vídeo. Quadros-chave enormes
@@ -201,6 +231,18 @@ pub fn build_ffmpeg_args(
     }
 }
 
+/// Imagem neutra da pausa. Não cita `ddagrab`: com a pausa ligada a tela não é lida.
+pub fn build_blank_args(port: u16) -> Vec<String> {
+    let dest = format!("rtp://127.0.0.1:{port}?pkt_size=1200");
+    "-hide_banner -loglevel warning -re -f lavfi -i color=c=0x15183f:s=1280x720:r=10 \
+     -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline \
+     -g 10 -bf 0 -b:v 300k -f rtp"
+        .split_whitespace()
+        .map(String::from)
+        .chain([dest])
+        .collect()
+}
+
 impl VideoPipeline {
     pub async fn start(cfg: CaptureSettings) -> Result<Self, String> {
         let socket = UdpSocket::bind("127.0.0.1:0")
@@ -211,20 +253,21 @@ impl VideoPipeline {
             .map_err(|e| format!("Falha ao ler porta UDP: {e}"))?
             .port();
 
-        let (initial_child, encoder_name) = match spawn_and_probe_ffmpeg(port, true, &cfg).await {
-            Ok(c) => (c, "h264_nvenc".to_string()),
-            Err(nvenc_err) => {
-                warn!("NVENC falhou ({nvenc_err}), tentando fallback libx264...");
-                let c = spawn_and_probe_ffmpeg(port, false, &cfg)
-                    .await
-                    .map_err(|cpu_err| {
-                        format!("Falha ao iniciar FFmpeg (NVENC: {nvenc_err}; libx264: {cpu_err})")
-                    })?;
-                (c, "libx264".to_string())
-            }
-        };
+        let shared = Arc::new(Shared {
+            port,
+            settings: StdMutex::new(cfg),
+            swap: Mutex::new(()),
+            gate_closed: AtomicBool::new(false),
+            nvenc_works: AtomicBool::new(true),
+        });
+        let (initial_child, encoder_name) = shared.spawn().await?;
+        let blank = shared.settings.lock().unwrap().blank;
+        if !blank && encoder_name != "h264_nvenc" {
+            warn!("NVENC indisponível neste PC; usando libx264 (CPU).");
+            shared.nvenc_works.store(false, Ordering::SeqCst);
+        }
 
-        info!("Captura de vídeo iniciada (ddagrab + {encoder_name}) -> UDP 127.0.0.1:{port}");
+        info!("Captura de vídeo iniciada ({encoder_name}) -> UDP 127.0.0.1:{port}");
 
         let child = Arc::new(Mutex::new(Some(initial_child)));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -232,6 +275,7 @@ impl VideoPipeline {
             Arc::new(RwLock::new(Vec::new()));
 
         let tracks_forward = Arc::clone(&tracks);
+        let shared_forward = Arc::clone(&shared);
         let forward_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             let mut logged_rx = false;
@@ -243,6 +287,9 @@ impl VideoPipeline {
                         if !logged_rx {
                             info!("Primeiro pacote RTP recebido do FFmpeg ({n} bytes)");
                             logged_rx = true;
+                        }
+                        if shared_forward.gate_closed.load(Ordering::SeqCst) {
+                            continue;
                         }
                         continuity.rewrite(&mut buf[..n], Instant::now());
                         let list = tracks_forward.read().await;
@@ -283,7 +330,7 @@ impl VideoPipeline {
         // Monitora quedas do ddagrab (ex.: troca para tela cheia ao abrir Balatro) e reinicia
         let child_mon = Arc::clone(&child);
         let stop_mon = Arc::clone(&stopping);
-        let prefer_nvenc = encoder_name == "h264_nvenc";
+        let shared_mon = Arc::clone(&shared);
         let monitor_task = tokio::spawn(async move {
             let mut backoff_ms = 500u64;
             loop {
@@ -315,21 +362,19 @@ impl VideoPipeline {
                 if stop_mon.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut restarted = Err("NVENC não estava em uso".to_string());
-                if prefer_nvenc {
-                    restarted = spawn_and_probe_ffmpeg(port, true, &cfg).await;
+                let _swap = shared_mon.swap.lock().await;
+                // Uma mudança de configuração pode ter trazido a captura de volta nesse meio-tempo
+                if child_mon.lock().await.is_some() {
+                    continue;
                 }
-                if restarted.is_err() {
-                    restarted = spawn_and_probe_ffmpeg(port, false, &cfg).await;
-                }
-                match restarted {
-                    Ok(new_child) => {
-                        info!("Captura FFmpeg reiniciada -> UDP 127.0.0.1:{port}");
+                match shared_mon.spawn().await {
+                    Ok((new_child, name)) => {
+                        info!("Captura FFmpeg reiniciada ({name}) -> UDP 127.0.0.1:{port}");
                         *child_mon.lock().await = Some(new_child);
                     }
                     Err(err) => {
                         backoff_ms = (backoff_ms * 2).min(4000);
-                        warn!("Reinício do FFmpeg falhou ({err}); nova tentativa em {backoff_ms}ms");
+                        warn!("Reinício falhou: {err}; nova tentativa em {backoff_ms}ms");
                     }
                 }
             }
@@ -341,12 +386,35 @@ impl VideoPipeline {
             monitor_task: Mutex::new(Some(monitor_task)),
             forward_task: Mutex::new(Some(forward_task)),
             tracks,
-            encoder_name,
+            shared,
+            encoder_name: StdMutex::new(encoder_name),
         })
     }
 
-    pub fn encoder_name(&self) -> &str {
-        &self.encoder_name
+    pub fn encoder_name(&self) -> &'static str {
+        *self.encoder_name.lock().unwrap()
+    }
+
+    /// Troca resolução, FPS, bitrate ou pausa sem derrubar os convidados: a numeração RTP segue
+    /// contínua. Ao retornar, nenhum quadro da configuração anterior será mais enviado.
+    pub async fn reconfigure(&self, change: impl FnOnce(&mut CaptureSettings)) {
+        let _swap = self.shared.swap.lock().await;
+        change(&mut self.shared.settings.lock().unwrap());
+        self.shared.gate_closed.store(true, Ordering::SeqCst);
+        if let Some(mut old) = self.child.lock().await.take() {
+            let _ = old.kill().await;
+        }
+        // Descarta o que o processo antigo deixou no buffer do sistema
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        self.shared.gate_closed.store(false, Ordering::SeqCst);
+        match self.shared.spawn().await {
+            Ok((child, name)) => {
+                *self.encoder_name.lock().unwrap() = name;
+                *self.child.lock().await = Some(child);
+            }
+            // O monitor continua tentando, já com a configuração nova
+            Err(e) => warn!("{e}"),
+        }
     }
 
     pub async fn add_track(&self, track: Arc<TrackLocalStaticRTP>) {
@@ -373,7 +441,7 @@ impl VideoPipeline {
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            info!("Captura FFmpeg ({}) encerrada.", self.encoder_name);
+            info!("Captura FFmpeg encerrada.");
         }
         self.tracks.write().await.clear();
     }
@@ -411,11 +479,16 @@ async fn spawn_and_probe_ffmpeg(
     cfg: &CaptureSettings,
 ) -> Result<Child, String> {
     let limit = match cfg.max_height {
+        _ if cfg.blank => None,
         0 => None,
         max if use_nvenc => screen_height(cfg).await.filter(|h| *h > max).map(|_| max),
         max => Some(max),
     };
-    let args = build_ffmpeg_args(port, use_nvenc, cfg.fps, &cfg.bitrate, limit);
+    let args = if cfg.blank {
+        build_blank_args(port)
+    } else {
+        build_ffmpeg_args(port, use_nvenc, cfg.fps, &cfg.bitrate, limit)
+    };
     let mut cmd = Command::new(&cfg.program);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -584,6 +657,7 @@ mod tests {
             fps: 30,
             bitrate: "1000k".into(),
             max_height: 0,
+            blank: false,
         })
         .await
         .expect("primeira execução");
@@ -599,5 +673,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(runs(), 4, "nada pode reiniciar depois do encerramento");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn privacy_pause_never_reads_the_screen() {
+        let args = build_blank_args(5004).join(" ");
+        assert!(!args.contains("ddagrab"), "{args}");
+        assert!(args.contains("color=") && args.ends_with("rtp://127.0.0.1:5004?pkt_size=1200"));
     }
 }

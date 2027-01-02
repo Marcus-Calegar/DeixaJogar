@@ -36,6 +36,7 @@
       <button id="quickPlayBtn" class="btn btn-play">Entrar na partida</button>
       <p id="identityHint" class="hint">Seu amigo recebe o pedido e decide na hora.</p>
       <p id="padHint" class="hint pad-hint">Tem um controle? Conecte e aperte um botão: ele já mexe aqui na tela.</p>
+      <button id="padSetupBtn" class="btn btn-secondary btn-sm pad-setup-btn" style="display:none;">Configurar controle</button>
     </section>
 
     <section class="games" aria-labelledby="gamesTitle">
@@ -60,19 +61,25 @@
     </div>
   </div>
 
+  <dialog id="padSetup" class="modal" aria-labelledby="padSetupTitle">
+    <progress id="padSetupProgress" value="0" max="1"></progress>
+    <h2 id="padSetupTitle" aria-live="polite"></h2>
+    <p id="padSetupText"></p>
+    <div class="modal-actions">
+      <button id="padSetupSkip" class="btn">Pular este</button>
+      <button id="padSetupCancel" class="btn btn-secondary">Cancelar</button>
+      <button id="padSetupReset" class="btn btn-secondary">Voltar ao padrão</button>
+    </div>
+  </dialog>
+
+  <script src="/gamepad.js"></script>
   <script src="/lobby.js"></script>
+  <script src="/pad-setup.js"></script>
   <script type="module">
     // O lobby funciona inteiro sem 3D: se o WebGL faltar, fica só o fundo colorido
     try {
       const { startLobby } = await import("/scene.js");
-      const hint = document.getElementById("padHint");
-      const text = hint.textContent;
-      window.stage3d = startLobby(document.getElementById("stage"), {
-        onPad(connected) {
-          hint.textContent = connected ? "Controle reconhecido! Você está no Pong da TV, use o analógico." : text;
-          hint.classList.toggle("on", connected);
-        },
-      });
+      window.stage3d = startLobby(document.getElementById("stage"));
       window.stage3d.setMode(document.body.dataset.mode || "idle");
       document.body.classList.add("has-3d");
     } catch (err) {

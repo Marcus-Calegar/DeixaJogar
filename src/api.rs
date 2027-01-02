@@ -1,10 +1,11 @@
 use crate::games::{launch_game, GameEntry};
 use crate::rtc::handle_signal_ws;
 use crate::requests::{JoinRequest, RequestStatus};
+use crate::diagnostics;
 use crate::security;
 use crate::state::{
     extract_tailscale_name, is_local_host, now_ms, ActiveSessionInfo, AppState, HostEvent,
-    LobbyEvent,
+    LobbyEvent, MediaState,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
@@ -63,7 +64,9 @@ struct RequestStatusResponse {
 #[derive(Debug, Serialize)]
 struct HostStateResponse {
     pending_requests: Vec<JoinRequest>,
-    active_session: Option<ActiveSessionInfo>,
+    sessions: Vec<ActiveSessionInfo>,
+    max_guests: usize,
+    media: MediaState,
     vigem_ready: bool,
     tailscale_url: String,
     tailscale_command: String,
@@ -79,6 +82,27 @@ struct ApprovePayload {
 
 fn default_true() -> bool {
     true
+}
+
+/// Ajustes ao vivo; campos ausentes ficam como estão.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MediaPayload {
+    paused: Option<bool>,
+    audio: Option<bool>,
+    fps: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    max_height: Option<u32>,
+}
+
+impl MediaPayload {
+    fn is_valid(&self) -> bool {
+        self.fps.is_none_or(|v| (15..=120).contains(&v))
+            && self.bitrate_kbps.is_none_or(|v| (500..=50_000).contains(&v))
+            && self
+                .max_height
+                .is_none_or(|v| v == 0 || ((240..=4320).contains(&v) && v % 2 == 0))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +158,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api_host_reject_request),
         )
         .route("/api/host/session/stop", post(api_host_stop_session))
+        .route("/api/host/sessions/{id}/stop", post(api_host_stop_one))
+        .route("/api/host/media", post(api_host_media))
+        .route("/api/host/diagnostics", get(api_host_diagnostics))
         // WebSockets
         .route("/ws/lobby", get(ws_lobby))
         .route("/ws/host", get(ws_host))
@@ -193,13 +220,14 @@ async fn api_me(
     let ts_name = extract_tailscale_name(&headers, addr);
     let tailscale_user = ts_name.is_some();
     let is_host = is_local_host(&headers, addr);
-    let active = state.active_session.read().await;
-    let status = if active.is_some() {
-        "busy".to_string()
-    } else {
-        "available".to_string()
+    let LobbyEvent::StatusChanged {
+        status,
+        active_game,
+        ..
+    } = state.lobby_snapshot().await
+    else {
+        unreachable!("o retrato do lobby é sempre StatusChanged")
     };
-    let active_game = active.as_ref().map(|s| s.info.game_name.clone());
 
     Json(MeResponse {
         name: ts_name,
@@ -296,7 +324,7 @@ async fn api_request_status(
         RequestStatus::Expired => ("expired", None, None),
         RequestStatus::Cancelled => ("cancelled", None, None),
         RequestStatus::Approved { session_id } => {
-            match state.session_info().await.filter(|s| s.id == session_id) {
+            match state.sessions_info().await.into_iter().find(|s| s.id == session_id) {
                 Some(s) => ("approved", None, Some(s.token)),
                 None => ("ended", None, None),
             }
@@ -341,10 +369,10 @@ async fn api_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 async fn has_active_session(state: &AppState, token: Option<&str>) -> bool {
-    match (state.session_info().await, token) {
-        (Some(session), Some(token)) => session.token == token,
-        _ => false,
-    }
+    let Some(token) = token else {
+        return false;
+    };
+    state.sessions_info().await.iter().any(|s| s.token == token)
 }
 
 async fn api_host_state(
@@ -357,11 +385,12 @@ async fn api_host_state(
     }
 
     let pending_requests = state.requests.read().await.pending().to_vec();
-    let active_session = state.session_info().await;
 
     Json(HostStateResponse {
         pending_requests,
-        active_session,
+        sessions: state.sessions_info().await,
+        max_guests: state.config.max_guests,
+        media: state.media.borrow().clone(),
         vigem_ready: state.gamepad.is_driver_available(),
         tailscale_url: state.config.tailscale_url.clone(),
         tailscale_command: state.config.tailscale_serve_command(),
@@ -384,15 +413,17 @@ async fn api_host_approve_request(
 
     let should_launch = body.map(|b| b.launch_game).unwrap_or(true);
 
+    // Conferido antes de retirar da fila: o pedido continua lá para quando abrir vaga
+    if state.is_full().await {
+        return json_error(
+            StatusCode::CONFLICT,
+            "A sala está cheia. Encerre a vaga de alguém antes de aceitar.",
+        );
+    }
+
     let Some(removed_req) = state.requests.write().await.take(&id, now_ms()) else {
         return json_error(StatusCode::NOT_FOUND, "Solicitação não encontrada.");
     };
-
-
-    // Encerra sessão anterior, se existir
-    state
-        .stop_active_session("Nova sessão iniciada pelo anfitrião.")
-        .await;
 
     let mut launch_error = None;
     if should_launch {
@@ -414,9 +445,19 @@ async fn api_host_approve_request(
         game_name: removed_req.game_name.clone(),
         started_at_ms: now_ms(),
         connected: false,
+        controller: 0, // definido pela vaga
     };
-    state.start_session(info.clone()).await;
-    info!("Solicitação aprovada: '{}' -> '{}'", info.guest_name, info.game_name);
+    let Some(info) = state.start_session(info).await else {
+        // Duas aprovações ao mesmo tempo disputaram a última vaga
+        let reason = "A sala encheu agora há pouco.".to_string();
+        let mut requests = state.requests.write().await;
+        requests.resolve(&removed_req.id, RequestStatus::Rejected { reason });
+        return json_error(StatusCode::CONFLICT, "A sala está cheia.");
+    };
+    info!(
+        "Solicitação aprovada: '{}' -> '{}' (Controle {})",
+        info.guest_name, info.game_name, info.controller
+    );
 
     state.requests.write().await.resolve(
         &removed_req.id,
@@ -481,10 +522,69 @@ async fn api_host_stop_session(
     }
 
     let stopped = state
-        .stop_active_session("Sessão encerrada pelo anfitrião.")
+        .stop_all_sessions("Sessão encerrada pelo anfitrião.")
         .await;
     info!("Kill Switch acionado (sessão encerrada: {stopped})");
     Json(serde_json::json!({ "ok": true, "stopped": stopped })).into_response()
+}
+
+async fn api_host_stop_one(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_local_host(&headers, addr) {
+        return forbidden_host_only();
+    }
+    if !state.stop_session(&id, "O anfitrião encerrou sua vaga.").await {
+        return json_error(StatusCode::NOT_FOUND, "Essa pessoa já saiu.");
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// Pausa de privacidade, som e qualidade, sem derrubar ninguém.
+async fn api_host_media(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(new): Json<MediaPayload>,
+) -> Response {
+    if !is_local_host(&headers, addr) {
+        return forbidden_host_only();
+    }
+    if !new.is_valid() {
+        return json_error(StatusCode::BAD_REQUEST, "Valor de qualidade fora do permitido.");
+    }
+    state
+        .change_media(|m| {
+            m.paused = new.paused.unwrap_or(m.paused);
+            m.audio = new.audio.unwrap_or(m.audio);
+            m.fps = new.fps.unwrap_or(m.fps);
+            m.max_height = new.max_height.unwrap_or(m.max_height);
+            if let Some(kbps) = new.bitrate_kbps {
+                m.bitrate = format!("{kbps}k");
+            }
+        })
+        .await;
+    Json(state.media.borrow().clone()).into_response()
+}
+
+async fn api_host_diagnostics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !is_local_host(&headers, addr) {
+        return forbidden_host_only();
+    }
+    let checks = diagnostics::run(
+        state.gamepad.is_driver_available(),
+        state.config.port,
+        &state.config.tailscale_serve_command(),
+    )
+    .await;
+    Json(checks).into_response()
 }
 
 async fn ws_lobby(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {

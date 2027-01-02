@@ -224,6 +224,171 @@ const tests = {
     assert.deepEqual(errors, []);
   },
 
+  async "pausa esconde a tela de verdade e volta sozinha"(h) {
+    const page = await h.play(await h.context());
+    const id = (await h.state()).active_session.id;
+    // Cor média do vídeo recebido: a tela de teste é colorida, a pausa é um azul liso
+    const color = () =>
+      page.evaluate(() => {
+        const c = new OffscreenCanvas(8, 8).getContext("2d");
+        c.drawImage(document.getElementById("remoteVideo"), 0, 0, 8, 8);
+        const d = c.getImageData(0, 0, 8, 8).data;
+        let far = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          far = Math.max(far, Math.abs(d[i] - 21), Math.abs(d[i + 1] - 24), Math.abs(d[i + 2] - 63));
+        }
+        return far;
+      });
+    assert.ok((await color()) > 60, "antes da pausa a tela aparece");
+
+    await h.post("/api/host/media", { paused: true });
+    await until("aviso", async () => (await overlay(page)) === "Pausa rapidinha", 3000);
+    await until("imagem neutra", async () => (await color()) < 14, 4000);
+    const ffmpeg = execSync(`ps -o args= --ppid ${h.proc.pid}`).toString();
+    assert.ok(!ffmpeg.includes("testsrc2"), "a tela ainda está sendo capturada");
+    // Nem reiniciar a captura nem recarregar a página pode revelar a tela
+    h.killCapture();
+    await page.reload();
+    await until("imagem neutra de novo", async () => (await frames(page)) > 3 && (await color()) < 14);
+    assert.equal(await overlay(page), "Pausa rapidinha");
+
+    await h.post("/api/host/media", { paused: false });
+    await until("jogo de volta", async () => (await watching(page)) && (await color()) > 60, 8000);
+    assert.equal((await h.state()).active_session.id, id);
+  },
+
+  async "três amigos jogam juntos com uma captura só"(h) {
+    const ana = await h.play(await h.context(), "Ana");
+    const bia = await h.play(await h.context(), "Bia");
+    const caio = await h.play(await h.context(), "Caio");
+    const captures = () => execSync(`pgrep -c -P ${h.proc.pid}`).toString().trim();
+    assert.equal(captures(), "1");
+    assert.deepEqual((await h.state()).sessions.map((s) => [s.guest_name, s.controller]), [["Ana", 2], ["Bia", 3], ["Caio", 4]]);
+
+    const panel = await (await h.context()).newPage();
+    await panel.goto(`${h.url}/host.html`);
+    await until("três vagas no painel", async () => (await panel.locator(".seat").count()) === 3);
+    await panel.locator(".seat", { hasText: "Bia" }).locator("button").click();
+    await until("Bia fora", async () => (await overlay(bia)) === "Sessão encerrada", 4000);
+    assert.ok((await watching(ana)) && (await watching(caio)), "os outros continuam");
+    assert.equal(captures(), "1");
+
+    // O monitor mostra só o controle escolhido
+    await panel.locator(".seat", { hasText: "Caio" }).click();
+    await caio.evaluate("virtualButtonsMask = 1");
+    await until("A do Caio", () => panel.evaluate(`!!document.querySelector('[data-viz-bit="1"].active')`), 3000);
+    await panel.locator(".seat", { hasText: "Ana" }).click();
+    await sleep(600);
+    assert.ok(!(await panel.evaluate(`!!document.querySelector('[data-viz-bit="1"].active')`)));
+  },
+
+  async "som chega ao convidado e obedece aos botões"(h) {
+    const page = await h.play(await h.context());
+    const energy = () =>
+      page.evaluate(`(async () => {
+        let e = 0;
+        (await pc.getStats()).forEach((r) => {
+          if (r.type === "inbound-rtp" && r.kind === "audio") e = r.totalAudioEnergy || 0;
+        });
+        return e;
+      })()`);
+    const growing = async () => {
+      const a = await energy();
+      await sleep(500);
+      return (await energy()) - a > 0.001;
+    };
+    await until("som tocando", growing);
+    assert.equal(await page.evaluate("remoteAudio.paused"), false);
+    await h.post("/api/host/media", { audio: false });
+    await until("anfitrião desligou", async () => !(await growing()), 4000);
+    await h.post("/api/host/media", { audio: true });
+    await until("anfitrião religou", growing, 4000);
+    await h.post("/api/host/media", { paused: true });
+    await until("pausa cala o som", async () => !(await growing()), 4000);
+    await h.post("/api/host/media", { paused: false });
+    await until("jogo de volta", () => watching(page), 8000);
+    await page.click("#soundBtn");
+    assert.equal(await page.evaluate("remoteAudio.muted"), true);
+    await page.reload();
+    await until("preferência lembrada", () => page.evaluate("remoteAudio.srcObject && remoteAudio.muted"));
+  },
+
+  async "controle genérico é configurado no lobby e vibra no jogo"(h) {
+    const context = await h.context();
+    await context.addInitScript(() => {
+      // Modelo de controle barato: sem layout padrão, gatilho em eixo e direcional em eixo único
+      const pad = (window.fakePad = {
+        connected: true, mapping: "", id: "Generico USB", index: 0,
+        buttons: Array.from({ length: 12 }, () => ({ pressed: false, value: 0 })),
+        axes: [0, 0, 0, -1, 0, 0, 0, 0, 0, 3.28],
+        vibrationActuator: {
+          effects: [],
+          playEffect(_, e) {
+            this.effects.push(e);
+            return Promise.resolve();
+          },
+        },
+      });
+      navigator.getGamepads = () => [pad, null, null, null];
+    });
+    const lobby = await context.newPage();
+    await lobby.goto(h.url);
+    await lobby.click("#padSetupBtn");
+    const title = () => lobby.textContent("#padSetupTitle");
+    const use = async (expected, apply, release) => {
+      await until(expected, async () => (await title()) === expected, 3000);
+      await lobby.evaluate(apply);
+      await until("passo aceito", async () => (await title()) !== expected, 3000);
+      await lobby.evaluate(release);
+      await sleep(60);
+    };
+    const button = (i) => [`fakePad.buttons[${i}] = { pressed: true, value: 1 }`, `fakePad.buttons[${i}] = { pressed: false, value: 0 }`];
+    const axis = (i, v, rest = 0) => [`fakePad.axes[${i}] = ${v}`, `fakePad.axes[${i}] = ${rest}`];
+    await use("Aperte A", ...button(2)); // A e B em posições trocadas
+    await use("Aperte B", ...button(1));
+    for (const s of ["Aperte X", "Aperte Y", "Aperte LB", "Aperte RB"]) await use(s, `padSetupSkip.click()`, "0");
+    await use("Aperte LT até o fim", ...axis(3, 1, -1));
+    for (const s of ["Aperte RT até o fim", "Aperte Select", "Aperte Start"]) await use(s, `padSetupSkip.click()`, "0");
+    await use("Direcional para cima", ...axis(9, -1, 3.28));
+    await use("Direcional para baixo", ...axis(9, 0.142, 3.28));
+    await use("Direcional para a esquerda", ...axis(9, 0.714, 3.28));
+    await use("Direcional para a direita", ...axis(9, -0.428, 3.28));
+    await use("Analógico esquerdo para a direita", ...axis(0, 1));
+    await use("Analógico esquerdo para baixo", ...axis(1, 1));
+    await use("Analógico direito para a direita", ...axis(4, 1));
+    await use("Analógico direito para baixo", ...axis(5, -1)); // eixo invertido
+    for (const s of ["Afunde o analógico esquerdo"]) await use(s, `padSetupSkip.click()`, "0");
+    await lobby.click("#padSetupSkip");
+    await until("salvo", () => lobby.evaluate("!padSetup.open && !PadInput.needsSetup(fakePad)"));
+    await lobby.close();
+
+    const page = await h.play(context);
+    const read = (change) => page.evaluate(`${change}; readGamepadPacket()`);
+    assert.equal((await read("0")).buttons, 0, "em repouso nada fica apertado");
+    assert.equal((await read(button(2)[0])).buttons, 1, "botão 2 virou A");
+    await read(button(2)[1]);
+    assert.equal((await read("fakePad.axes[3] = 1")).lt, 255);
+    assert.equal((await read("fakePad.axes[3] = -1")).lt, 0);
+    assert.equal((await read("fakePad.axes[9] = -0.714")).buttons, (1 << 10) | (1 << 13), "diagonal: cima + direita");
+    assert.equal((await read("fakePad.axes[9] = 3.28; fakePad.axes[5] = -1")).ry, 1);
+
+    await page.evaluate(`dc.onmessage({ data: '{"rumble":[255,51]}' })`);
+    const [effect] = await page.evaluate("fakePad.vibrationActuator.effects");
+    assert.deepEqual([effect.strongMagnitude, effect.weakMagnitude], [1, 0.2]);
+  },
+
+  async "qualidade muda no meio do jogo pelo painel"(h) {
+    const page = await h.play(await h.context());
+    const panel = await (await h.context()).newPage();
+    await panel.goto(`${h.url}/host.html`);
+    await until("checagens", async () => (await panel.locator(".check").count()) >= 4, 12000);
+    await panel.selectOption("#qualitySelect", "fluida");
+    await until("720p", () => page.evaluate("remoteVideo.videoHeight === 720"));
+    await until("vídeo contínuo", () => watching(page));
+    await panel.selectOption("#qualitySelect", "nitida");
+    await until("1080p", () => page.evaluate("remoteVideo.videoHeight === 1080"));
+  },
+
   async "tela maior que 1080p é reduzida"(h) {
     const page = await h.play(await h.context());
     await until("resolução", () => page.evaluate(`remoteVideo.videoHeight === 1080`));
@@ -268,6 +433,8 @@ const tests = {
 };
 const environments = {
   "tela maior que 1080p é reduzida": { E2E_SCREEN: "2560x1440" },
+  "qualidade muda no meio do jogo pelo painel": { E2E_SCREEN: "1920x1080" },
+  "som chega ao convidado e obedece aos botões": { DEIXAJOGAR_AUDIO: "tom" },
 };
 
 const queue = Object.entries(tests).filter(([name]) => name.includes(process.argv[2] ?? ""));

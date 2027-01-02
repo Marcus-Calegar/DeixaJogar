@@ -1,6 +1,7 @@
-use crate::capture::VideoPipeline;
+use crate::audio::AudioHub;
+use crate::capture::{CaptureSettings, VideoPipeline};
 use crate::config::AppConfig;
-use crate::gamepad::{GamepadPacket, VirtualGamepadController};
+use crate::gamepad::{GamepadPacket, VirtualGamepadController, MAX_PADS};
 use crate::games::GameEntry;
 use crate::requests::{JoinRequest, RequestBook};
 use crate::security::{host_name, is_loopback_name};
@@ -10,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use webrtc::peer_connection::RTCPeerConnection;
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +25,24 @@ pub struct ActiveSessionInfo {
     pub game_name: String,
     pub started_at_ms: u64,
     pub connected: bool,
+    /// Número do controle no jogo: 2, 3 ou 4.
+    pub controller: usize,
+}
+
+impl ActiveSessionInfo {
+    fn slot(&self) -> usize {
+        self.controller - 2
+    }
+}
+
+/// O que o anfitrião ajusta durante a partida.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaState {
+    pub paused: bool,
+    pub audio: bool,
+    pub fps: u32,
+    pub bitrate: String,
+    pub max_height: u32,
 }
 
 /// Motivo pelo qual o servidor encerrou uma conexão de sinalização.
@@ -52,13 +71,15 @@ pub struct ActiveSession {
 pub enum HostEvent {
     StateChanged {
         pending_requests: Vec<JoinRequest>,
-        active_session: Option<ActiveSessionInfo>,
+        sessions: Vec<ActiveSessionInfo>,
         vigem_ready: bool,
+        media: MediaState,
     },
     RequestAdded {
         request: JoinRequest,
     },
     GamepadState {
+        controller: usize,
         packet: GamepadPacket,
     },
 }
@@ -68,7 +89,10 @@ pub enum HostEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LobbyEvent {
     StatusChanged {
+        /// `available`, `playing` (há vaga) ou `busy` (sala cheia).
         status: String,
+        players: usize,
+        max_players: usize,
         active_game: Option<String>,
         vigem_ready: bool,
     },
@@ -79,15 +103,17 @@ pub enum LobbyEvent {
 pub struct AppState {
     pub games: Vec<GameEntry>,
     pub requests: RwLock<RequestBook>,
-    pub active_session: RwLock<Option<ActiveSession>>,
+    pub sessions: RwLock<Vec<ActiveSession>>,
     pub gamepad: Arc<VirtualGamepadController>,
     pub capture: Arc<Mutex<Option<VideoPipeline>>>,
     pub host_tx: broadcast::Sender<HostEvent>,
     pub lobby_tx: broadcast::Sender<LobbyEvent>,
     pub config: AppConfig,
     next_connection: AtomicU64,
-    /// Conexão que manda no Controle 2 agora (0 = nenhuma).
-    current_connection: AtomicU64,
+    /// Conexão que manda em cada controle agora (0 = nenhuma).
+    current: [AtomicU64; MAX_PADS],
+    pub audio: AudioHub,
+    pub media: watch::Sender<MediaState>,
 }
 
 impl AppState {
@@ -98,33 +124,50 @@ impl AppState {
     ) -> Self {
         let (host_tx, _) = broadcast::channel(128);
         let (lobby_tx, _) = broadcast::channel(128);
+        let (media, _) = watch::channel(MediaState {
+            paused: false,
+            audio: config.audio != crate::audio::AudioSource::Off,
+            fps: config.video_fps,
+            bitrate: config.video_bitrate.clone(),
+            max_height: config.video_max_height,
+        });
         Self {
             games,
             requests: RwLock::new(RequestBook::default()),
-            active_session: RwLock::new(None),
+            sessions: RwLock::default(),
             gamepad,
             capture: Arc::new(Mutex::new(None)),
             host_tx,
             lobby_tx,
+            audio: AudioHub::new(config.audio),
+            media,
             config,
             next_connection: AtomicU64::new(1),
-            current_connection: AtomicU64::new(0),
+            current: Default::default(),
         }
     }
 
     pub async fn host_snapshot(&self) -> HostEvent {
         HostEvent::StateChanged {
             pending_requests: self.requests.read().await.pending().to_vec(),
-            active_session: self.session_info().await,
+            sessions: self.sessions_info().await,
+            media: self.media.borrow().clone(),
             vigem_ready: self.gamepad.is_driver_available(),
         }
     }
 
     pub async fn lobby_snapshot(&self) -> LobbyEvent {
-        let active_game = self.session_info().await.map(|s| s.game_name);
+        let sessions = self.sessions_info().await;
+        let status = match sessions.len() {
+            0 => "available",
+            n if n < self.config.max_guests => "playing",
+            _ => "busy",
+        };
         LobbyEvent::StatusChanged {
-            status: if active_game.is_some() { "busy" } else { "available" }.to_string(),
-            active_game,
+            status: status.to_string(),
+            players: sessions.len(),
+            max_players: self.config.max_guests,
+            active_game: sessions.into_iter().next().map(|s| s.game_name),
             vigem_ready: self.gamepad.is_driver_available(),
         }
     }
@@ -134,32 +177,43 @@ impl AppState {
         let _ = self.lobby_tx.send(self.lobby_snapshot().await);
     }
 
-    pub async fn session_info(&self) -> Option<ActiveSessionInfo> {
-        self.active_session.read().await.as_ref().map(|s| s.info.clone())
+    pub async fn sessions_info(&self) -> Vec<ActiveSessionInfo> {
+        let mut list: Vec<_> = self.sessions.read().await.iter().map(|s| s.info.clone()).collect();
+        list.sort_by_key(|s| s.controller);
+        list
     }
 
-    /// Instala a sessão recém-aprovada e pluga o Controle 2.
-    pub async fn start_session(&self, info: ActiveSessionInfo) {
-        let mut active = self.active_session.write().await;
-        self.gamepad.plug_in();
-        *active = Some(ActiveSession {
-            info,
+    pub async fn is_full(&self) -> bool {
+        self.sessions.read().await.len() >= self.config.max_guests
+    }
+
+    /// Ocupa a primeira vaga livre e pluga o controle dela. `None` se a sala está cheia.
+    pub async fn start_session(&self, mut info: ActiveSessionInfo) -> Option<ActiveSessionInfo> {
+        let mut sessions = self.sessions.write().await;
+        let slot = (0..self.config.max_guests)
+            .find(|slot| !sessions.iter().any(|s| s.info.slot() == *slot))?;
+        info.controller = slot + 2;
+        self.gamepad.plug_in(slot);
+        sessions.push(ActiveSession {
+            info: info.clone(),
             connection: None,
             last_dropped: 0,
         });
+        Some(info)
     }
 
     /// Torna esta a conexão corrente da sessão e avisa a anterior de que foi substituída.
-    /// Retorna `None` se o token não corresponde à sessão ativa.
+    /// Devolve o id da conexão e a vaga, ou `None` se o token não é de nenhuma sessão.
     pub async fn attach_connection(
         &self,
         token: &str,
         pc: &Arc<RTCPeerConnection>,
-    ) -> Option<(u64, oneshot::Receiver<ConnectionEnd>)> {
-        let mut active = self.active_session.write().await;
-        let session = active.as_mut().filter(|s| s.info.token == token)?;
+    ) -> Option<(u64, usize, oneshot::Receiver<ConnectionEnd>)> {
+        let mut sessions = self.sessions.write().await;
+        let session = sessions.iter_mut().find(|s| s.info.token == token)?;
 
         let id = self.next_connection.fetch_add(1, Ordering::SeqCst);
+        let slot = session.info.slot();
         let (end_tx, end_rx) = oneshot::channel();
         let old = session.connection.replace(ActiveConnection {
             id,
@@ -167,21 +221,21 @@ impl AppState {
             end_tx,
         });
         session.info.connected = false;
-        self.current_connection.store(id, Ordering::SeqCst);
-        self.gamepad.neutralize();
+        self.current[slot].store(id, Ordering::SeqCst);
+        self.gamepad.neutralize(slot);
         if let Some(old) = old {
             // A própria conexão antiga fecha seu PeerConnection ao receber o aviso
             let _ = old.end_tx.send(ConnectionEnd::Replaced);
         }
-        Some((id, end_rx))
+        Some((id, slot, end_rx))
     }
 
     pub fn is_current_connection(&self, id: u64) -> bool {
-        self.current_connection.load(Ordering::SeqCst) == id
+        self.current.iter().any(|c| c.load(Ordering::SeqCst) == id)
     }
 
     pub async fn mark_connected(&self, id: u64) {
-        if let Some(s) = self.active_session.write().await.as_mut() {
+        for s in self.sessions.write().await.iter_mut() {
             if s.connection.as_ref().is_some_and(|c| c.id == id) {
                 s.info.connected = true;
             }
@@ -193,18 +247,18 @@ impl AppState {
     /// Uma conexão que já foi substituída não altera nada.
     pub async fn detach_connection(self: &Arc<Self>, id: u64) {
         {
-            let mut active = self.active_session.write().await;
-            let Some(s) = active
-                .as_mut()
-                .filter(|s| s.connection.as_ref().is_some_and(|c| c.id == id))
+            let mut sessions = self.sessions.write().await;
+            let Some(s) = sessions
+                .iter_mut()
+                .find(|s| s.connection.as_ref().is_some_and(|c| c.id == id))
             else {
                 return;
             };
             s.connection = None;
             s.info.connected = false;
             s.last_dropped = id;
-            self.current_connection.store(0, Ordering::SeqCst);
-            self.gamepad.neutralize();
+            self.current[s.info.slot()].store(0, Ordering::SeqCst);
+            self.gamepad.neutralize(s.info.slot());
         }
         self.emit_state_snapshot().await;
 
@@ -212,7 +266,7 @@ impl AppState {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(state.config.reconnect_secs)).await;
             state
-                .stop_session_if("O convidado desconectou.", |s| {
+                .stop_sessions("O convidado desconectou.", |s| {
                     s.connection.is_none() && s.last_dropped == id
                 })
                 .await;
@@ -221,43 +275,60 @@ impl AppState {
 
     /// O convidado clicou em Sair: encerra sem esperar o prazo de reconexão.
     pub async fn leave_session(&self, id: u64) {
-        self.stop_session_if("O convidado saiu.", |s| {
+        self.stop_sessions("O convidado saiu.", |s| {
             s.connection.as_ref().is_some_and(|c| c.id == id)
         })
         .await;
     }
 
-    pub async fn stop_active_session(&self, reason: &str) -> bool {
-        self.stop_session_if(reason, |_| true).await
+    pub async fn stop_session(&self, session_id: &str, reason: &str) -> bool {
+        self.stop_sessions(reason, |s| s.info.id == session_id).await
     }
 
-    async fn stop_session_if(
+    pub async fn stop_all_sessions(&self, reason: &str) -> bool {
+        self.stop_sessions(reason, |_| true).await
+    }
+
+    async fn stop_sessions(
         &self,
         reason: &str,
-        should_stop: impl FnOnce(&ActiveSession) -> bool,
+        should_stop: impl Fn(&ActiveSession) -> bool,
     ) -> bool {
-        let session = {
-            let mut active = self.active_session.write().await;
-            if !active.as_ref().is_some_and(should_stop) {
-                return false;
+        let stopped: Vec<ActiveSession> = {
+            let mut sessions = self.sessions.write().await;
+            let (stopped, kept) = std::mem::take(&mut *sessions)
+                .into_iter()
+                .partition(|s| should_stop(s));
+            *sessions = kept;
+            for s in &stopped {
+                // Solta e despluga o controle antes de qualquer espera
+                self.current[s.info.slot()].store(0, Ordering::SeqCst);
+                self.gamepad.unplug(s.info.slot());
             }
-            self.current_connection.store(0, Ordering::SeqCst);
-            // Solta e despluga o controle antes de qualquer espera
-            self.gamepad.unplug();
-            active.take()
+            stopped
         };
+        if stopped.is_empty() {
+            return false;
+        }
 
-        if let Some(conn) = session.and_then(|s| s.connection) {
+        let mut closing = Vec::new();
+        for conn in stopped.into_iter().filter_map(|s| s.connection) {
             let _ = conn
                 .end_tx
                 .send(ConnectionEnd::SessionEnded(reason.to_string()));
-            let _ = tokio::time::timeout(Duration::from_secs(2), conn.peer_connection.close()).await;
+            let pc = conn.peer_connection;
+            closing.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
+            }));
+        }
+        for c in closing {
+            let _ = c.await;
         }
 
         let pipeline = {
             let mut cap = self.capture.lock().await;
-            // Se outra sessão já começou, a captura em uso é dela
-            if self.active_session.read().await.is_none() {
+            // Com alguém ainda na sala, a captura continua para os outros
+            if self.sessions.read().await.is_empty() {
                 cap.take()
             } else {
                 None
@@ -268,6 +339,39 @@ impl AppState {
         }
         self.emit_state_snapshot().await;
         true
+    }
+
+    pub fn capture_settings(&self) -> CaptureSettings {
+        let m = self.media.borrow();
+        CaptureSettings {
+            program: "ffmpeg".to_string(),
+            fps: m.fps,
+            bitrate: m.bitrate.clone(),
+            max_height: m.max_height,
+            blank: m.paused,
+        }
+    }
+
+    /// Aplica um ajuste do anfitrião. A pausa corta controle e som antes de trocar a imagem.
+    pub async fn change_media(&self, change: impl FnOnce(&mut MediaState)) {
+        let before = self.media.borrow().clone();
+        self.media.send_modify(change);
+        let after = self.media.borrow().clone();
+
+        self.audio.set_muted(after.paused || !after.audio);
+        if after.paused {
+            for slot in 0..MAX_PADS {
+                self.gamepad.neutralize(slot);
+            }
+        }
+        let picture = |m: &MediaState| (m.paused, m.fps, m.bitrate.clone(), m.max_height);
+        if picture(&before) != picture(&after) {
+            if let Some(pipeline) = self.capture.lock().await.as_ref() {
+                let settings = self.capture_settings();
+                pipeline.reconfigure(|s| *s = settings).await;
+            }
+        }
+        self.emit_state_snapshot().await;
     }
 
     /// Expira periodicamente pedidos abandonados.
@@ -418,8 +522,10 @@ mod tests {
                 game_name: "Jogo".into(),
                 started_at_ms: 0,
                 connected: false,
+                controller: 0,
             })
-            .await;
+            .await
+            .expect("há vaga");
         state
     }
 
@@ -431,8 +537,8 @@ mod tests {
     #[tokio::test]
     async fn replaced_connection_cannot_end_the_new_one() {
         let state = state_with_session(1).await;
-        let (a, a_end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
-        let (b, _b_end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
+        let (a, _, a_end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
+        let (b, _, _b_end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
         assert_eq!(a_end.await.unwrap(), ConnectionEnd::Replaced);
 
         // Limpeza atrasada de A, inclusive após o prazo de reconexão
@@ -440,33 +546,33 @@ mod tests {
         state.leave_session(a).await;
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(state.is_current_connection(b));
-        assert!(state.session_info().await.is_some());
+        assert!(!state.sessions_info().await.is_empty());
     }
 
     #[tokio::test]
     async fn drop_keeps_authorization_for_the_grace_period_only() {
         let state = state_with_session(1).await;
-        let (a, _e) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
+        let (a, _, _e) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
         state.detach_connection(a).await;
-        let (b, _e) = state
+        let (b, _, _e) = state
             .attach_connection("token-secreto", &peer().await)
             .await
             .expect("deve poder voltar dentro do prazo");
         tokio::time::sleep(Duration::from_millis(1300)).await;
-        assert!(state.session_info().await.is_some(), "o prazo de A não vale para B");
+        assert!(!state.sessions_info().await.is_empty(), "o prazo de A não vale para B");
 
         state.detach_connection(b).await;
         tokio::time::sleep(Duration::from_millis(1300)).await;
-        assert!(state.session_info().await.is_none());
+        assert!(state.sessions_info().await.is_empty());
         assert!(state.attach_connection("token-secreto", &peer().await).await.is_none());
     }
 
     #[tokio::test]
     async fn stop_and_leave_revoke_immediately() {
         let state = state_with_session(60).await;
-        let (_, end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
+        let (_, _, end) = state.attach_connection("token-secreto", &peer().await).await.unwrap();
         assert!(state.attach_connection("outro", &peer().await).await.is_none());
-        assert!(state.stop_active_session("fim").await);
+        assert!(state.stop_all_sessions("fim").await);
         assert_eq!(end.await.unwrap(), ConnectionEnd::SessionEnded("fim".into()));
         assert!(state.attach_connection("token-secreto", &peer().await).await.is_none());
     }
@@ -478,5 +584,52 @@ mod tests {
         let lobby = serde_json::to_string(&state.lobby_snapshot().await).unwrap();
         assert!(!host.contains("token"), "{host}");
         assert!(!lobby.contains("token"), "{lobby}");
+    }
+
+    fn guest(name: &str) -> ActiveSessionInfo {
+        ActiveSessionInfo {
+            id: name.into(),
+            token: format!("token-{name}"),
+            guest_name: name.into(),
+            game_id: "g".into(),
+            game_name: "Jogo".into(),
+            started_at_ms: 0,
+            connected: false,
+            controller: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn room_holds_three_and_reuses_the_freed_seat() {
+        let state = state_with_session(60).await;
+        let bia = state.start_session(guest("bia")).await.unwrap();
+        let caio = state.start_session(guest("caio")).await.unwrap();
+        assert_eq!((bia.controller, caio.controller), (3, 4));
+        assert!(state.is_full().await);
+        assert!(state.start_session(guest("davi")).await.is_none());
+
+        let (caio_conn, slot, mut caio_end) =
+            state.attach_connection("token-caio", &peer().await).await.unwrap();
+        assert_eq!(slot, 2);
+
+        // Sai quem está no meio; os outros nem percebem
+        assert!(state.stop_session("bia", "fim").await);
+        assert!(state.is_current_connection(caio_conn));
+        assert!(caio_end.try_recv().is_err());
+        let davi = state.start_session(guest("davi")).await.unwrap();
+        assert_eq!(davi.controller, 3);
+        assert_eq!(state.sessions_info().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pause_survives_until_the_host_resumes() {
+        let state = state_with_session(60).await;
+        state.change_media(|m| m.paused = true).await;
+        assert!(state.capture_settings().blank);
+        state.stop_all_sessions("fim").await;
+        state.start_session(guest("bia")).await.unwrap();
+        assert!(state.capture_settings().blank, "trocar de convidado não pode mostrar a tela");
+        state.change_media(|m| m.paused = false).await;
+        assert!(!state.capture_settings().blank);
     }
 }
